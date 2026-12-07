@@ -374,7 +374,7 @@ class _TouchSpecularBridgeState extends State<_TouchSpecularBridge> {
       // LiquidGlassRenderObject.computePassTransform() so uTouchPosition
       // matches FlutterFragCoord() inside ImageFilterLayer transforms
       // (e.g. CupertinoSheetRoute's ScaleTransition with filterQuality).
-      final filterChild = findEnclosingImageFilterTransform(ro)?.child;
+      final filterChild = findEnclosingPassSpace(ro);
       if (filterChild != null &&
           isRenderObjectAncestor(filterChild, layerBox)) {
         pos = layerBox.localToGlobal(v.position, ancestor: filterChild);
@@ -1122,9 +1122,9 @@ class RenderLiquidGlassLayer extends LiquidGlassRenderObject
         captureImage != null) {
       return false;
     }
-    final filterTransform = enclosingImageFilterTransform();
-    final transform = filterTransform != null
-        ? getTransformTo(filterTransform.child)
+    final passSpace = findEnclosingPassSpace(this);
+    final transform = passSpace != null
+        ? getTransformTo(passSpace)
         : (layer?.currentTransform ?? getTransformTo(null));
     final passRect = enclosingBackdropPassRect();
     // Painted this frame where it is now and in the same backdrop pass:

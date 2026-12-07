@@ -6,7 +6,7 @@ import 'package:flutter/widgets.dart';
 
 import '../../src/engine/internal/transform_tracking_repaint_boundary_mixin.dart';
 import '../../src/engine/rendering/liquid_glass_render_object.dart'
-    show findEnclosingBackdropPassRect, findEnclosingImageFilterTransform;
+    show findEnclosingBackdropPassRect, findEnclosingPassSpace;
 import '../../src/engine/shader_image_filter.dart';
 
 /// The edge a [ProgressiveBlur] is *strongest* at; it eases to perfectly sharp
@@ -412,7 +412,7 @@ class _RenderProgressiveBlur extends RenderProxyBox
   /// `FlutterFragCoord()` inside `progressive_blur.frag`.
   Offset _computeOriginPx() {
     final dpr = _devicePixelRatio;
-    final filterChild = findEnclosingImageFilterTransform(this)?.child;
+    final filterChild = findEnclosingPassSpace(this);
     final originInSpace = localToGlobal(Offset.zero, ancestor: filterChild);
     final passRect = findEnclosingBackdropPassRect(this);
     if (passRect == null) {

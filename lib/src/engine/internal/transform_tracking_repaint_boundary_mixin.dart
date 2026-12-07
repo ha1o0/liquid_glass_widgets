@@ -14,6 +14,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 
+import '../glass_coordinate_root.dart';
+
 mixin TransformTrackingRepaintBoundaryMixin on RenderProxyBox {
   @override
   GeometryTransformTrackingLayer? get layer =>
@@ -76,7 +78,11 @@ mixin TransformTrackingRenderObjectMixin on RenderProxyBox {
   /// `getTransformTo(ancestor)` instead of `getTransformTo(null)`, avoiding
   /// full-tree walks and redundant post-frame callbacks when an entire glass
   /// subtree translates together (e.g. scrolling cards).
-  RenderObject? get transformTrackingAncestor => null;
+  ///
+  /// Defaults to the enclosing enabled [RenderGlassCoordinateRoot], whose
+  /// offscreen image an ancestor moves without repainting the glass.
+  RenderObject? get transformTrackingAncestor =>
+      RenderGlassCoordinateRoot.enclosing(this);
 
   GeometryTransformTrackingLayer setUpLayer(Offset offset) {
     // ignore: unnecessary_this

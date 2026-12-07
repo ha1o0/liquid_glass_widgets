@@ -6,7 +6,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/rendering.dart';
 import '../../src/engine/rendering/liquid_glass_render_object.dart'
-    show findEnclosingImageFilterTransform, isRenderObjectAncestor;
+    show findEnclosingPassSpace, isRenderObjectAncestor;
 import '../../src/renderer/glass_backdrop_group.dart';
 import '../../src/renderer/liquid_glass_renderer.dart';
 
@@ -325,9 +325,8 @@ class _GlassEffectState extends State<GlassEffect>
     Offset? currentPos;
     if (boundaryBox != null) {
       final selfRo = context.findRenderObject();
-      final filterChild = selfRo != null
-          ? findEnclosingImageFilterTransform(selfRo)?.child
-          : null;
+      final filterChild =
+          selfRo != null ? findEnclosingPassSpace(selfRo) : null;
       if (filterChild != null &&
           isRenderObjectAncestor(filterChild, boundaryBox)) {
         currentPos = boundaryBox.localToGlobal(

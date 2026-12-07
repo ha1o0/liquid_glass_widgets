@@ -18,6 +18,7 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 import '../../renderer/liquid_glass_renderer.dart'
     show debugPaintLiquidGlassGeometry;
+import '../glass_coordinate_root.dart';
 import '../glass_face_optics.dart';
 import '../liquid_glass.dart' show RenderLiquidGlass;
 import '../liquid_glass_settings.dart';
@@ -33,14 +34,38 @@ import '../snap_rect_to_pixels.dart';
 /// into an unscaled offscreen subpass via `ImageFilter.matrix` and scales the
 /// result afterwards, even though [RenderTransform.applyPaintTransform] still
 /// multiplies the scale into `getTransformTo(null)`.
+///
+/// Stops at an enabled [RenderGlassCoordinateRoot]: a filter above it belongs
+/// to the composition the offscreen image is later drawn into.
 RenderTransform? findEnclosingImageFilterTransform(RenderObject node) {
   RenderObject? cursor = node.parent;
   while (cursor != null) {
+    if (cursor is RenderGlassCoordinateRoot && cursor.enabled) return null;
     if (cursor is RenderTransform &&
         cursor.filterQuality != null &&
         cursor.child != null &&
         cursor.hasSize) {
       return cursor;
+    }
+    cursor = cursor.parent;
+  }
+  return null;
+}
+
+/// The render object whose local coordinates are the coordinates of the pass
+/// that [node] paints into: the nearest enabled [RenderGlassCoordinateRoot] or
+/// the child of a filtered [RenderTransform] (see
+/// [findEnclosingImageFilterTransform]), whichever is closer, or `null` for
+/// the screen. Pass it as `ancestor:` to `getTransformTo` / `localToGlobal`.
+RenderBox? findEnclosingPassSpace(RenderObject node) {
+  RenderObject? cursor = node.parent;
+  while (cursor != null) {
+    if (cursor is RenderGlassCoordinateRoot && cursor.enabled) return cursor;
+    if (cursor is RenderTransform &&
+        cursor.filterQuality != null &&
+        cursor.child != null &&
+        cursor.hasSize) {
+      return cursor.child;
     }
     cursor = cursor.parent;
   }
@@ -116,7 +141,12 @@ Rect? findEnclosingBackdropPassRect(
   RenderObject? passNode;
   Rect? passLocal;
   RenderTransform? filterTransform;
+  RenderGlassCoordinateRoot? coordinateRoot;
   while (cursor != null) {
+    if (cursor is RenderGlassCoordinateRoot && cursor.enabled) {
+      coordinateRoot = cursor;
+      break;
+    }
     if (cursor is RenderTransform &&
         cursor.filterQuality != null &&
         cursor.child != null &&
@@ -163,12 +193,14 @@ Rect? findEnclosingBackdropPassRect(
   }
   if (passNode != null) {
     final global = MatrixUtils.transformRect(
-      passNode.getTransformTo(filterTransform?.child),
+      passNode.getTransformTo(filterTransform?.child ?? coordinateRoot),
       passLocal!,
     );
     final surfaceSize = filterTransform != null
         ? filterTransform.size
-        : (rootSurfaceSize ?? _rootSurfaceSizeOf(node));
+        : coordinateRoot != null
+            ? coordinateRoot.size
+            : (rootSurfaceSize ?? _rootSurfaceSizeOf(node));
     // Coverage never exceeds the enclosing surface.
     return global.intersect(Offset.zero & surfaceSize);
   }
@@ -393,13 +425,8 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
   /// `getTransformTo(filterTransform.child)` (pre-filter subpass space) when
   /// inside a [RenderTransform] with non-null [RenderTransform.filterQuality].
   @protected
-  Matrix4 computePassTransform() {
-    final filterTransform = enclosingImageFilterTransform();
-    if (filterTransform != null) {
-      return getTransformTo(filterTransform.child);
-    }
-    return getTransformTo(null);
-  }
+  Matrix4 computePassTransform() =>
+      getTransformTo(findEnclosingPassSpace(this));
 
   /// Screen-space (logical) rect of the nearest enclosing Impeller compositor
   /// pass that a [BackdropFilterLayer] in this subtree samples from, or null
