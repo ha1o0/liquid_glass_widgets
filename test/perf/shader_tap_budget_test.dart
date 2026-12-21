@@ -291,18 +291,18 @@ void main() {
       expect(scene, isNot(contains('float b16n')));
     });
 
-    test('geometry shader guards deep-interior early-out against ellipses', () {
+    test(
+        'geometry shader guards deep-interior early-out against ellipses, arrows, and asymmetric radii',
+        () {
       expect(
         geo,
         contains(
-          'bool unitGradBound = (numShapes == 1) && (uShapeData[0] != 2.0)',
+          'if ((s.type != 1.0 && s.type != 3.0) || s.rTop != s.rBottom)',
         ),
       );
       expect(
         geo,
-        contains(
-          'if (unitGradBound && uThickness > 0.0 && sd < -(uThickness + edgePad + smoothing))',
-        ),
+        contains('if (uThickness > 0.0 && sd < -deepBound)'),
       );
     });
 
@@ -323,13 +323,17 @@ void main() {
       expect(bilinear, contains('clamp(uv, halfTexel'));
     });
 
-    test('progressive_blur stops at 3*sigma with taps at most 2 px apart', () {
+    test('progressive_blur stops at 3*sigma with taps never wider than 2 px',
+        () {
       expect(progBlur, contains('const float kMaxStride = 2.0;'));
       expect(progBlur, contains('float reach = 3.0 * sigma;'));
       expect(
         progBlur,
-        contains(
-            'float taps = min(ceil(reach / kMaxStride), float(kMaxTaps));'),
+        contains('clamp(reach / 24.0, 1.0, kMaxStride);'),
+      );
+      expect(
+        progBlur,
+        contains('float taps = min(ceil(reach / stride), float(kMaxTaps));'),
       );
       expect(progBlur, contains('if (float(i) > taps) {'));
     });

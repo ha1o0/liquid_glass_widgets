@@ -139,6 +139,7 @@ class GlassContainer extends StatelessWidget {
     this.useOwnLayer = false,
     this.quality,
     this.clipBehavior = Clip.none,
+    this.clipExpansion = EdgeInsets.zero,
     this.alignment,
     this.allowElevation = false,
     this.glowIntensity = 0.0,
@@ -174,6 +175,7 @@ class GlassContainer extends StatelessWidget {
     this.useOwnLayer = false,
     this.quality,
     this.clipBehavior = Clip.none,
+    this.clipExpansion = EdgeInsets.zero,
     this.width,
     this.height,
     this.color,
@@ -305,6 +307,14 @@ class GlassContainer extends StatelessWidget {
   /// Defaults to [Clip.none].
   final Clip clipBehavior;
 
+  /// Extra padding (in logical pixels) around the container's Impeller
+  /// repaint boundary and backdrop clip, forwarded to [AdaptiveGlass].
+  ///
+  /// Defaults to [EdgeInsets.zero]. Set to a positive margin when an ancestor
+  /// [Transform.scale] or [LiquidStretch] scales this container past its
+  /// layout bounds.
+  final EdgeInsets clipExpansion;
+
   /// Whether to allow elevation effects when in a grouped context.
   ///
   /// When false (default), the container won't darken or add rim effects
@@ -396,6 +406,7 @@ class GlassContainer extends StatelessWidget {
       quality: effectiveQuality,
       useOwnLayer: useOwnLayer,
       clipBehavior: clipBehavior,
+      clipExpansion: clipExpansion,
       allowElevation: allowElevation, // Configurable elevation behavior
       glowIntensity: glowIntensity,
       platformViewBackdrop: platformViewBackdrop,
@@ -450,8 +461,14 @@ class GlassContainer extends StatelessWidget {
       explicit: settings,
     );
 
+    final resolvedSolidColor = resolveGlassSolidSurfaceColor(
+      context,
+      override: color,
+    );
+
     Widget inner = InheritedGlassSurfaceStyle(
       surfaceStyle: GlassSurfaceStyle.solid,
+      solidColor: resolvedSolidColor.a > 0 ? resolvedSolidColor : null,
       child: InheritedLiquidGlass(
         settings: effectiveSettings,
         quality: effectiveQuality,
@@ -474,7 +491,7 @@ class GlassContainer extends StatelessWidget {
 
     return DecoratedBox(
       decoration: ShapeDecoration(
-        color: resolveGlassSolidSurfaceColor(context, override: color),
+        color: resolvedSolidColor,
         shape: shape,
       ),
       child: inner,

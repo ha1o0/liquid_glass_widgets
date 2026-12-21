@@ -1,7 +1,10 @@
 import 'dart:math' as math;
+import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/physics.dart';
 
+import '../../constants/glass_defaults.dart';
 import '../../src/renderer/liquid_glass_renderer.dart';
 import '../../src/widgets/surfaces/app_bar_scroll_under_surface.dart';
 import '../../src/widgets/surfaces/large_title_handover.dart';
@@ -33,7 +36,11 @@ enum GlassAppBarSurfaceStyle {
   ///   [GlassAppBar.backgroundColor] is transparent, the bar is not rendered
   ///   inside iPhone Duo's vertical strip or status row, and any enclosing
   ///   [GlassScaffold] extends its body behind the bar without explicitly
-  ///   customizing top scroll-edge fading.
+  ///   customizing top scroll-edge fading. When an enclosing
+  ///   `GlassAdaptiveScope` steps down to `GlassQuality.minimal`, yields to
+  ///   [GlassScaffold]'s lightweight `.soft` top fade (when edge fading is
+  ///   enabled) or skips the [BackdropFilter] blur in favour of a translucent
+  ///   tint and hairline.
   /// - Under [GlassStyle.ios26] and [GlassStyle.classic], resolves to
   ///   [transparent], matching native iOS 26 where top scroll edges stay soft
   ///   and borderless.
@@ -50,7 +57,10 @@ enum GlassAppBarSurfaceStyle {
   ///
   /// The surface paints as a sibling behind the bar's title and glass buttons
   /// (never wrapping the buttons in a backdrop filter), spans the status bar
-  /// and toolbar bounds, and respects [GlassAccessibilityData.reduceTransparency].
+  /// and toolbar bounds, respects [GlassAccessibilityData.reduceTransparency],
+  /// and skips its [BackdropFilter] (falling back to a translucent tint and
+  /// hairline) when an enclosing `GlassAdaptiveScope` steps down to
+  /// `GlassQuality.minimal`.
   ///
   /// When [GlassAppBar.automaticSurfaceVisibility] is `true` (the default),
   /// the surface stays completely invisible at scroll offset 0 (zero backdrop
@@ -168,6 +178,7 @@ class GlassAppBar extends StatelessWidget
     this.backdropTint,
     this.bottomBorder,
     this.notificationPredicate = defaultScrollNotificationPredicate,
+    this.scrollController,
     this.toolbarHeight = 44.0,
     this.padding = const EdgeInsets.symmetric(horizontal: 8),
     this.buttonSettings,
@@ -185,7 +196,8 @@ class GlassAppBar extends StatelessWidget
         pinnedBackButton = true,
         pinnedLeadingItemsSupplementBackButton = false,
         onBack = null,
-        buttonSize = null;
+        buttonSize = null,
+        routeTitle = null;
 
   /// Creates a glass app bar whose chrome pins above the [Navigator].
   ///
@@ -218,6 +230,7 @@ class GlassAppBar extends StatelessWidget
     bool backButton = true,
     bool leadingItemsSupplementBackButton = false,
     this.onBack,
+    this.routeTitle,
     this.buttonSize,
     this.centerTitle = true,
     // Whitelisted: Structural transparent default, not a Material colour.
@@ -229,6 +242,7 @@ class GlassAppBar extends StatelessWidget
     this.backdropTint,
     this.bottomBorder,
     this.notificationPredicate = defaultScrollNotificationPredicate,
+    this.scrollController,
     this.toolbarHeight = 44.0,
     EdgeInsetsGeometry? padding,
     this.buttonSettings,
@@ -257,6 +271,15 @@ class GlassAppBar extends StatelessWidget
 
   /// The primary content of the app bar, typically a [Text] widget.
   final Widget? title;
+
+  /// Plain-text title of this route for the back-button navigation history
+  /// menu of subsequent routes pushed above it.
+  ///
+  /// Only used by [GlassAppBar.pinned]. When null, [GlassAppBar.pinned]
+  /// automatically extracts text from a [Text] or [RichText] [title] widget,
+  /// and otherwise falls back to [GlassNavigationTitleScope]
+  /// (`.navigationTitle(...)`) or `CupertinoPageRoute.title`.
+  final String? routeTitle;
 
   /// A widget to display before the title, typically a back button.
   final Widget? leading;
@@ -336,12 +359,30 @@ class GlassAppBar extends StatelessWidget
   final BorderSide? bottomBorder;
 
   /// Predicate filtering which [ScrollNotification]s drive
-  /// [automaticSurfaceVisibility].
+  /// [automaticSurfaceVisibility] when neither [scrollController] nor
+  /// [largeTitleController] is provided.
   ///
   /// Defaults to [defaultScrollNotificationPredicate] (`notification.depth == 0`).
   /// Override when wrapping the body in a nested scroll container such as a
-  /// `TabBarView` or `NestedScrollView`.
+  /// `TabBarView` or `NestedScrollView`, or supply [scrollController] directly
+  /// to bind the bar to a specific [Scrollable].
   final ScrollNotificationPredicate notificationPredicate;
+
+  /// Optional [ScrollController] that drives [GlassAppBarSurfaceStyle.fullBlur]
+  /// when [automaticSurfaceVisibility] is `true`.
+  ///
+  /// When provided (or when [largeTitleController] is provided, whose
+  /// [GlassLargeTitleController.scrollController] is used by default), the
+  /// scroll-under surface reads the controller's live scroll extent immediately
+  /// on mount and update — restoring the blurred bar on frame 0 when remounting
+  /// over an already-scrolled view (such as kept-alive [IndexedStack] tabs) —
+  /// and ignores scroll notifications from unrelated scrollables (sibling tabs,
+  /// nested lists, or overlays).
+  ///
+  /// When both [scrollController] and [largeTitleController] are `null`, the
+  /// bar observes the enclosing [ScrollNotificationObserver] filtered by
+  /// [notificationPredicate].
+  final ScrollController? scrollController;
 
   /// The height of the toolbar row (excluding [bottom]).
   ///
@@ -515,6 +556,7 @@ class GlassAppBar extends StatelessWidget
         leadingItemsSupplementBackButton:
             pinnedLeadingItemsSupplementBackButton,
         onBack: onBack,
+        routeTitle: routeTitle ?? _extractPlainTitle(title),
         buttonSize: buttonSize,
         toolbarHeight: _effectiveToolbarHeight,
         buttonSettings: buttonSettings,
@@ -524,6 +566,19 @@ class GlassAppBar extends StatelessWidget
       );
     }
     return _buildBar(context);
+  }
+
+  static String? _extractPlainTitle(Widget? titleWidget) {
+    if (titleWidget is Text) {
+      final text = titleWidget.data ?? titleWidget.textSpan?.toPlainText();
+      final trimmed = text?.trim();
+      return (trimmed != null && trimmed.isNotEmpty) ? trimmed : null;
+    }
+    if (titleWidget is RichText) {
+      final trimmed = titleWidget.text.toPlainText().trim();
+      return trimmed.isNotEmpty ? trimmed : null;
+    }
+    return null;
   }
 
   /// Builds the bar itself.
@@ -643,6 +698,9 @@ class GlassAppBar extends StatelessWidget
           GlassScaffoldTopEdgePolicy.suppressesAutomaticFullBlurOf(context),
     );
 
+    final ScrollController? effectiveScrollController =
+        scrollController ?? largeTitleController?.scrollController;
+
     // Coordinate the optional iOS 27 scroll-under blurred surface with the
     // bar's GlassBackdropGroup and scoped Pass-1 hoisting: at scroll offset 0
     // (or non-fullBlur styles) bar buttons join an enclosing GlassScaffold
@@ -658,6 +716,7 @@ class GlassAppBar extends StatelessWidget
       backdropTint: backdropTint,
       bottomBorder: bottomBorder,
       notificationPredicate: notificationPredicate,
+      scrollController: effectiveScrollController,
       groupBackdrop: groupBackdrop,
       hasOpaqueBackground: backgroundColor.a > 0,
       content: content,
@@ -674,8 +733,10 @@ class GlassAppBar extends StatelessWidget
   /// here. This method is responsible only for styling and the optional
   /// collapse-controller opacity animation.
   ///
-  /// With a controller the result is wrapped in a [ListenableBuilder] so only
-  /// the title opacity rebuilds on scroll, not the entire bar.
+  /// With a controller the result is wrapped in an internal reveal widget so
+  /// only the title's opacity, vertical offset, and blur animate when the
+  /// collapse handover threshold is crossed, without rebuilding the bar or the
+  /// title widget itself during scroll.
   ///
   /// In iPhone Duo's vertical bar strip ([inStrip]) a large title is drawn
   /// here rather than in the scroll view, in the large title's weight at
@@ -730,25 +791,158 @@ class GlassAppBar extends StatelessWidget
 
     if (largeTitleController == null || largeInStrip) return styledTitle;
 
-    return ListenableBuilder(
-      listenable: largeTitleController!,
-      builder: (context, _) {
-        final progress = largeTitleController!.collapseProgress;
-        // iOS 26 bar title behaviour: invisible during the first half of the
-        // collapse, then fades in with ease-out over the second half.
-        // This matches UIKit's two-phase crossfade where the bar title only
-        // appears once the large title is mostly gone.
-        // At zero opacity the title is out of the semantics tree, so up to
-        // the handover only the large title is read, and after it only this.
-        final barProgress = ((progress - largeTitleHandoverProgress) /
-                (1.0 - largeTitleHandoverProgress))
-            .clamp(0.0, 1.0);
-        final barOpacity = Curves.easeOut.transform(barProgress);
-        return Opacity(
-          opacity: barOpacity,
-          child: styledTitle,
-        );
-      },
+    return _LargeTitleInlineReveal(
+      controller: largeTitleController!,
+      child: styledTitle,
+    );
+  }
+}
+
+/// Animates the inline navigation bar title in and out when the paired
+/// [GlassLargeTitle] crosses the collapse handover threshold.
+///
+/// Mirrors live iOS 27.0 UIKit (`HostedViewWrapper`): crossing the threshold
+/// triggers a critically damped spring (`440 ms` reveal / `670 ms` dismiss)
+/// that drives opacity (`0 ↔ 1`), vertical glide (`+15 pt ↔ 0 pt`), and
+/// gaussian blur (`4.0 ↔ 0.0` sigma) in lockstep. At rest (`0.0` or `1.0`),
+/// the ticker is idle and no offscreen `OpacityLayer` or `ImageFilterLayer` is
+/// composited.
+class _LargeTitleInlineReveal extends StatefulWidget {
+  const _LargeTitleInlineReveal({
+    required this.controller,
+    required this.child,
+  });
+
+  final GlassLargeTitleController controller;
+  final Widget child;
+
+  @override
+  State<_LargeTitleInlineReveal> createState() =>
+      _LargeTitleInlineRevealState();
+}
+
+class _LargeTitleInlineRevealState extends State<_LargeTitleInlineReveal>
+    with SingleTickerProviderStateMixin {
+  static final ImageFilter _identityFilter = ImageFilter.blur();
+
+  late bool _visible;
+  late final AnimationController _anim;
+
+  @override
+  void initState() {
+    super.initState();
+    _visible = isLargeTitleInlineVisible(
+      widget.controller,
+      widget.controller.collapseProgress,
+    );
+    _anim = AnimationController.unbounded(
+      vsync: this,
+      value: _visible ? 1.0 : 0.0,
+    );
+    widget.controller.addListener(_onControllerChanged);
+  }
+
+  @override
+  void didUpdateWidget(_LargeTitleInlineReveal oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onControllerChanged);
+      widget.controller.addListener(_onControllerChanged);
+      final next = isLargeTitleInlineVisible(
+        widget.controller,
+        widget.controller.collapseProgress,
+      );
+      if (next != _visible) {
+        _visible = next;
+        _anim.stop();
+        _anim.value = next ? 1.0 : 0.0;
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_onControllerChanged);
+    _anim.dispose();
+    super.dispose();
+  }
+
+  void _onControllerChanged() {
+    final next = isLargeTitleInlineVisible(
+      widget.controller,
+      widget.controller.collapseProgress,
+    );
+    if (next == _visible) return;
+    final start = _anim.isAnimating ? _anim.value : (_visible ? 1.0 : 0.0);
+    final velocity = _anim.isAnimating ? _anim.velocity : 0.0;
+    _visible = next;
+    if (!mounted) return;
+    // Update ExcludeSemantics synchronously so the single-heading invariant
+    // with GlassLargeTitle holds on the exact threshold-crossing frame.
+    setState(() {});
+    final target = next ? 1.0 : 0.0;
+    final reduceMotion = GlassAccessibilityData.of(context).reduceMotion;
+    if (reduceMotion) {
+      _anim.value = start.clamp(0.0, 1.0);
+      _anim.animateTo(
+        target,
+        duration: GlassDefaults.animationDurationFast,
+        curve: Curves.easeOut,
+      );
+      return;
+    }
+    final spring =
+        next ? largeTitleInlineRevealSpring : largeTitleInlineDismissSpring;
+    _anim.animateWith(
+      SpringSimulation(
+        spring,
+        start,
+        target,
+        velocity,
+        tolerance: largeTitleInlineSpringTolerance,
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final reduceMotion = GlassAccessibilityData.of(context).reduceMotion;
+    return ExcludeSemantics(
+      excluding: !_visible,
+      child: AnimatedBuilder(
+        animation: _anim,
+        child: widget.child,
+        builder: (context, child) {
+          final t = _anim.isAnimating
+              ? _anim.value.clamp(0.0, 1.0)
+              : (_visible ? 1.0 : 0.0);
+          final dy = reduceMotion || t == 0.0 || t == 1.0
+              ? 0.0
+              : largeTitleInlineOffsetY * (1.0 - t);
+          final sigma = reduceMotion || t == 0.0 || t == 1.0
+              ? 0.0
+              : largeTitleInlineBlurSigma * (1.0 - t);
+          final blurActive = sigma > largeTitleInlineBlurThreshold;
+          return Transform.translate(
+            offset: Offset(0.0, dy),
+            child: Opacity(
+              opacity: t,
+              alwaysIncludeSemantics: true,
+              child: ImageFiltered(
+                enabled: blurActive,
+                imageFilter: blurActive
+                    ? ImageFilter.blur(
+                        sigmaX: sigma,
+                        sigmaY: sigma,
+                        tileMode: TileMode.decal,
+                      )
+                    : _identityFilter,
+                child: child,
+              ),
+            ),
+          );
+        },
+      ),
     );
   }
 }

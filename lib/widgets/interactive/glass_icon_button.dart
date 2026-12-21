@@ -1,6 +1,8 @@
 import 'package:flutter/cupertino.dart';
 import '../../src/renderer/liquid_glass_renderer.dart';
+import '../../src/types/glass_button_size_metrics.dart';
 
+import '../../types/glass_button_size.dart';
 import '../../types/glass_button_style.dart';
 import '../../types/glass_quality.dart';
 import '../../types/glass_surface_style.dart';
@@ -16,7 +18,7 @@ import 'glass_button.dart';
 ///
 /// - Icon-only button (no text/labels)
 /// - Liquid glass effect with interactive glow
-/// - Squash and stretch animation on tap
+/// - Native iOS 26 / 27 spring press inflation and drag stretch
 /// - Two rendering modes (grouped/standalone)
 /// - Circular or rounded square shapes
 /// - Disabled state support
@@ -48,7 +50,7 @@ import 'glass_button.dart';
 ///   icon: Icon(Icons.star),
 ///   onPressed: () {},
 ///   glowColor: Colors.yellow,
-///   glowRadius: 30,
+///   glowRadius: 1.5,
 /// )
 /// ```
 ///
@@ -93,14 +95,15 @@ class GlassIconButton extends StatelessWidget {
     required this.icon,
     required this.onPressed,
     super.key,
-    this.size = 44,
+    double? size,
+    this.buttonSize,
     this.iconSize,
     this.iconColor,
     this.shape = GlassIconButtonShape.circle,
-    this.borderRadius = 12,
+    double? borderRadius,
     this.glowColor,
-    this.glowRadius = 20,
-    this.interactionScale = 0.95,
+    this.glowRadius,
+    this.interactionScale,
     this.useOwnLayer = false,
     this.settings,
     this.quality,
@@ -115,7 +118,22 @@ class GlassIconButton extends StatelessWidget {
     this.focusNode,
     this.autofocus = false,
     this.semanticLabel,
-  });
+  })  : size = size ??
+            (buttonSize == null
+                ? 44
+                : buttonSize == GlassButtonSize.large
+                    ? GlassButtonSizeMetrics.largeMinHeight
+                    : buttonSize == GlassButtonSize.medium
+                        ? GlassButtonSizeMetrics.mediumMinHeight
+                        : GlassButtonSizeMetrics.compactMinHeight),
+        borderRadius = borderRadius ??
+            (buttonSize == null
+                ? 12
+                : buttonSize == GlassButtonSize.large
+                    ? GlassButtonSizeMetrics.largeBorderRadius
+                    : buttonSize == GlassButtonSize.medium
+                        ? GlassButtonSizeMetrics.mediumBorderRadius
+                        : GlassButtonSizeMetrics.compactBorderRadius);
 
   // Default icon colors are resolved at build time from CupertinoColors.label
   // (or luminance-contrasted white/black for prominent/opaque fills) so they
@@ -153,11 +171,19 @@ class GlassIconButton extends StatelessWidget {
   /// If null, the button is disabled and interaction effects are disabled.
   final VoidCallback? onPressed;
 
-  /// Scale factor when pressed.
+  /// Scale factor applied when pressed.
   ///
-  /// Values less than 1.0 create a "squash" effect on tap.
-  /// Defaults to 0.95 (95% of original size).
-  final double interactionScale;
+  /// - `null` (default): matches [GlassButton] and native iOS 26 / 27
+  ///   Liquid Glass buttons — resolves through
+  ///   `GlassInteractionSettings.interactionScale` if configured on the theme,
+  ///   otherwise grows the button's longest side by ~17 pt
+  ///   ([LiquidStretch.nativePressGrowth], so a 44 pt circle inflates
+  ///   ~1.38× and a 56 pt circle ~1.30×) on a snappy spring.
+  /// - `1.0`: no press scaling.
+  /// - `> 1.0`: fixed inflation factor (e.g. `1.15`).
+  /// - `< 1.0`: fixed shrink / squash factor (e.g. `0.95` to restore the
+  ///   legacy pre-iOS 26 squash feel).
+  final double? interactionScale;
 
   // ===========================================================================
   // Size and Shape Properties
@@ -165,8 +191,20 @@ class GlassIconButton extends StatelessWidget {
 
   /// Size of the button (width and height).
   ///
-  /// Defaults to 44 (iOS standard touch target).
+  /// Defaults to [GlassButtonSize.minHeight] when [buttonSize] is supplied, or
+  /// `44` (iOS standard touch target) otherwise. Explicit values take
+  /// precedence over [buttonSize].
   final double size;
+
+  /// Optional native iOS size preset (`UIButton.Configuration.Size`).
+  ///
+  /// Sets default [size] (`28`, `28`, `34`, or `50 pt`), [iconSize] (`18`,
+  /// `18`, `21`, or `22 pt`), and rounded-square [borderRadius] (`8`, `8`,
+  /// `10`, or `14 pt`). Explicit [size], [iconSize], and [borderRadius]
+  /// parameters always take precedence. Presets match UIKit's painted bounds
+  /// without inflating hit-test geometry; add outer padding when a `44 × 44 pt`
+  /// minimum touch target is required.
+  final GlassButtonSize? buttonSize;
 
   /// Shape of the button.
   ///
@@ -188,10 +226,14 @@ class GlassIconButton extends StatelessWidget {
   /// If null, uses white with low opacity.
   final Color? glowColor;
 
-  /// Radius of the glow effect in logical pixels.
+  /// Radius of the press glow effect as a multiple of [size].
   ///
-  /// Defaults to 20.
-  final double glowRadius;
+  /// Forwarded directly to [GlassButton.glowRadius]:
+  /// - `null` (default) — uses [GlassButton]'s native iOS 26/27 calibrated
+  ///   specular glow (`1.6×` [size] with creamy blur falloff).
+  /// - `0.0` — disables the local touch glow completely.
+  /// - `> 0.0` — explicit multiplier of [size] (e.g. `1.5`, `4.0`).
+  final double? glowRadius;
 
   // ===========================================================================
   // Glass Effect Properties
@@ -282,7 +324,7 @@ class GlassIconButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final effectiveIconSize = iconSize ?? (size * 0.5);
+    final effectiveIconSize = iconSize ?? buttonSize?.iconSize ?? (size * 0.5);
     final isEnabled = onPressed != null;
 
     final effectiveSurfaceStyle = surfaceStyle ??

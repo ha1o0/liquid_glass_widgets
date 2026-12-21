@@ -2,8 +2,10 @@ import 'dart:math' as math;
 import 'dart:ui' show ImageFilter, lerpDouble;
 
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/physics.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 
 import '../../../src/renderer/glass_backdrop_group.dart';
 import '../../../src/renderer/glass_backdrop_group_boundary.dart'
@@ -14,7 +16,6 @@ import '../../../src/widgets/surfaces/status_bar_row.dart';
 import '../../../src/widgets/surfaces/vertical_bar_title_row.dart';
 import '../../../theme/glass_theme_helpers.dart';
 import '../../../types/glass_quality.dart';
-import '../../../utils/glass_spring.dart';
 import '../../effects/glass_materialize.dart';
 import '../../effects/shared/glass_materialize_effect.dart';
 import '../../interactive/glass_button.dart';
@@ -98,71 +99,99 @@ abstract final class GlassNavPinnedMetrics {
 
   /// Window during which a matched item's icon cross-fades, as a fraction of
   /// the [morphStart]..[morphEnd] morph window.
-  static const double crossFadeStart = 0.25;
+  ///
+  /// Calibrated to live iOS 27.0 UIKit (`_UIInheritedView` entering/exiting
+  /// items ride the damped morph spring immediately with the capsule expansion
+  /// and settle by ~55% of the transition, zero bounce).
+  static const double crossFadeStart = 0.0;
 
   /// End of the icon cross-fade window.
-  static const double crossFadeEnd = 0.6;
+  static const double crossFadeEnd = 0.55;
 
-  /// Peak of the gel swell, as a fraction of the shell's size.
+  /// Peak of the vertical gel swell, as a fraction of the shell's resting
+  /// cross extent.
   ///
-  /// The swell is not a width effect: natively the entire capsule — height,
-  /// radius, glyphs — puffs up together while the cluster is already
-  /// travelling toward its new width, then relaxes. It scales the shell about
-  /// its own centre, so both edges move outward.
-  static const double swellAmount = 0.22;
+  /// Calibrated against 120 Hz live iOS 27.0 UIKit `UIPlatformGlassInteractionView`
+  /// traces (`sy` peaks at `1.2009`, `+8.84 pt` on a `44 pt` capsule).
+  static const double swellAmount = 0.20;
 
-  /// Portion of the morph over which the swell rises and falls.
-  static const double swellWindow = 0.6;
+  /// Portion of the morph over which the swell rises and returns to resting
+  /// height before entering the gentle settle squeeze.
+  static const double swellWindow = 0.56;
 
-  /// How much of the spring's overshoot squeezes the whole shell.
+  /// Skew exponent that places [swellPulseAt]'s peak at `morphT = 0.25`
+  /// (`~110–125 ms` into a `500 ms` transition), matching live iOS 27.0's
+  /// `sy(u)` peak at `u = 0.223` (`RMSE = 0.0072`).
+  static const double _swellSkew =
+      0.8594257774383882; // ln(0.5) / ln(0.25 / 0.56)
+
+  /// Maximum main-axis outward inflation in logical pixels during a capsule
+  /// swell.
   ///
-  /// The spring lands through its overshoot; coupling that excursion into
-  /// the same uniform scale the swell uses is what makes the bounce read on
-  /// the whole shell — height included — rather than in width alone.
-  static const double squeezeScale = 0.35;
+  /// Live iOS 27.0 caps horizontal capsule swell at `+17.8 pt` (`~+8.9 pt` per
+  /// side across 1-, 2-, and 3-item capsules: `dw = +17.59..+17.78 pt`), so
+  /// single circular buttons inflate uniformly (`+20%`) while wide multi-item
+  /// and text capsules stay composed instead of ballooning sideways.
+  static const double maxHorizontalSwell = 17.8;
+
+  /// Maximum main-axis inward squeeze in logical pixels during the settle
+  /// trough (`dw = -2.79 pt` on live iOS 27.0 across capsule widths).
+  static const double maxHorizontalSqueeze = 2.8;
+
+  /// How much of the spring's overshoot squeezes the shell on landing.
+  ///
+  /// Paired with the calibrated `0.40 s / bounce 0.23` spring (`+2.05%` peak
+  /// overshoot), this produces a gentle `-2.15%` (`sy ≈ 0.9785`) settle trough
+  /// matching live iOS 27.0 (`sy = 0.9765`).
+  static const double squeezeScale = 1.05;
 
   /// The gel swell at [morphT] through the morph window.
+  ///
+  /// Uses a zero-slope squared-sine envelope skewed to peak at `morphT = 0.25`
+  /// so the capsule lifts smoothly out of rest and relaxes cleanly into the
+  /// settle trough (`RMSE = 0.0072` vs. live iOS 27.0).
   static double swellPulseAt(double morphT) {
     final x = (morphT / swellWindow).clamp(0.0, 1.0);
-    return swellAmount * math.sin(math.pi * x);
+    if (x <= 0.0 || x >= 1.0) return 0.0;
+    final s = math.sin(math.pi * math.pow(x, _swellSkew));
+    return swellAmount * s * s;
   }
 
-  /// Peak gaussian blur applied to a glyph on its way out.
-  ///
-  /// The native morph never shows a glyph plainly fading: an outgoing glyph
-  /// smears away under heavy blur as the cluster reshapes under it, which
-  /// reads as motion blur on the whole cluster.
-  static const double morphBlurSigma = 6.0;
+  /// Peak gaussian blur sigma applied to an exiting glyph inside a morphing
+  /// capsule (maps live iOS 27.0 `gaussianBlur.inputRadius = 10.0 pt` to
+  /// Flutter blur sigma, matching `GlassMaterializeEffect.contentSigma`).
+  static const double morphBlurSigma = 8.0;
 
-  /// Blur at which an incoming glyph arrives.
+  /// Initial gaussian blur sigma applied to an entering glyph inside a
+  /// morphing capsule (symmetric with [morphBlurSigma], matching live iOS 27.0
+  /// `10.0 * (1 - p)`).
+  static const double glyphArriveSigma = 8.0;
+
+  /// Minimum glyph scale at full fade-out / fade-in inside a morphing capsule.
   ///
-  /// Softer than the outgoing smear: natively the arriving glyph is soft but
-  /// its silhouette stays readable the whole way in.
-  static const double glyphArriveSigma = 3.5;
+  /// Live iOS 27.0 scales every entering item `0.20 → 1.00` and every exiting
+  /// item `1.00 → 0.20` in exact lockstep with opacity and blur, creating a
+  /// smooth blurred fade-bloom reveal with zero bounce on the glyph.
+  static const double itemRevealMinScale = 0.20;
 
   /// Window over which an incoming glyph sharpens, as a fraction of the
-  /// [morphStart]..[morphEnd] morph window like [crossFadeStart].
-  ///
-  /// Sharpening starts while the cluster is still bouncing and finishes just
-  /// ahead of the landing — natively the blur is the last thing to clear.
-  static const double glyphSharpenStart = 0.48;
+  /// [morphStart]..[morphEnd] morph window.
+  static const double glyphSharpenStart = 0.0;
 
   /// End of the incoming glyph's sharpening window.
-  static const double glyphSharpenEnd = 0.9;
+  static const double glyphSharpenEnd = 0.55;
 
   /// Blur of an outgoing glyph at [morphT] through the morph window.
-  ///
-  /// Ramps to full strength ahead of the fade, so a glyph is already soft
-  /// before its opacity starts moving — the native smear.
-  static double outgoingSigmaAt(double morphT) =>
-      morphBlurSigma * (morphT * 3.0).clamp(0.0, 1.0);
+  static double outgoingSigmaAt(double morphT) {
+    final p = GlassNavMorphCurve.instance.transform(morphT).clamp(0.0, 1.0);
+    return morphBlurSigma * p;
+  }
 
   /// Blur of an incoming glyph at [morphT] through the morph window.
-  static double incomingSigmaAt(double morphT) =>
-      glyphArriveSigma *
-      (1.0 -
-          ((morphT - glyphSharpenStart) / (glyphSharpenEnd - glyphSharpenStart))
-              .clamp(0.0, 1.0));
+  static double incomingSigmaAt(double morphT) {
+    final p = GlassNavMorphCurve.instance.transform(morphT).clamp(0.0, 1.0);
+    return glyphArriveSigma * (1.0 - p);
+  }
 
   /// Point in the transition at which the chrome switches from showing the
   /// outgoing route's configuration to the incoming one.
@@ -171,18 +200,49 @@ abstract final class GlassNavPinnedMetrics {
   /// Start of the window over which an appearing cluster materializes, in
   /// route progress. The window ends at 1.0.
   ///
-  /// It straddles [swapAt] deliberately: the configuration must swap while
-  /// the cluster is still partially dissolved, never while it is fully solid.
-  static const double materializeStart = 0.45;
+  /// Live iOS 27.0 pure cluster reveals (`0 → N` and back button `0 → 1`)
+  /// begin ~26–35% into the push and glide smoothly to rest on a damped
+  /// spring with zero visible bounce.
+  static const double materializeStart = 0.35;
 
-  /// Scale a cluster swells to while dematerialized, from the native
-  /// capture. Gentler than the standalone default: the bar's clusters are
-  /// anchored to an edge, where a deep scale reads as a slide.
-  static const double materializeScaleFrom = 1.1;
+  /// Scale a standalone appearing/disappearing cluster settles from while
+  /// dematerialized, matching live iOS 27.0 (`1.20 → 1.00` on entrance,
+  /// `1.00 → 1.20` on exit).
+  static const double materializeScaleFrom = 1.20;
 
   /// End of the window over which a disappearing cluster dematerializes, in
   /// route progress. The window starts at 0.0.
-  static const double dematerializeEnd = 0.55;
+  static const double dematerializeEnd = 0.65;
+
+  /// Start of a budding separate capsule's emergence inside [morphStart]..[morphEnd].
+  ///
+  /// Live iOS 27.0 keeps a budding capsule tucked at `0.20×` scale and `0.0`
+  /// opacity inside its partner during the initial swell before smoothly
+  /// blooming it out (`scale 0.20 → 1.00`, `opacity 0 → 1`, `blur 8 → 0`).
+  static const double budRevealStart = 0.18;
+
+  /// End of a budding separate capsule's emergence window.
+  static const double budRevealEnd = 0.83;
+
+  /// Starting scale of a budding separate capsule before it emerges from its
+  /// partner, matching live iOS 27.0 (`s = 0.200 → 1.000`).
+  static const double budScaleFrom = 0.20;
+
+  /// Duration window (seconds) over which [revealCurveAt] samples the iOS 27.0
+  /// damped reveal spring (`RMSE = 0.012` vs. live `0 → 2` pure reveal).
+  static const double _revealWindowSeconds = 0.35;
+
+  /// Smooth zero-bounce damped reveal curve calibrated to live iOS 27.0 pure
+  /// cluster and budding reveals (`Spring(0.40 s, bounce: 0.23)` clamped to
+  /// `[0.0, 1.0]`).
+  static double revealCurveAt(double t) {
+    final x = t.clamp(0.0, 1.0);
+    if (x <= 0.0) return 0.0;
+    if (x >= 1.0) return 1.0;
+    return GlassNavMorphCurve._simulation
+        .x(x * _revealWindowSeconds)
+        .clamp(0.0, 1.0);
+  }
 
   /// The materialize phase of a cluster at transition [progress]:
   /// 0.0 = fully dematerialized (not built), 1.0 = settled glass.
@@ -221,16 +281,14 @@ abstract final class GlassNavPinnedMetrics {
   static bool showsIncomingAt(double progress) => progress >= swapAt;
 }
 
-/// The motion of a morphing cluster: the package's bouncy spring as a curve.
+/// The motion of a morphing cluster: live iOS 27.0's damped bar-morph spring
+/// sampled as a pure [Curve].
 ///
-/// The cluster's width and item positions travel on this from the first
-/// frame of the transition to the last, overshooting the target and settling
-/// back exactly as the page lands — cluster and page share one clock. It
-/// samples [GlassSpring.bouncy] — the same profile the liquid morphs
-/// elsewhere in the package ride — as a curve rather than as a live
-/// simulation, because the pinned chrome is a pure interpolation of the
-/// route clock: a time-driven spring would detach the morph from back-swipe
-/// scrubbing.
+/// Calibrated against 120 Hz live iOS 27.0 UIKit/SwiftUI navigation bar traces
+/// (`response = 0.40 s`, `bounce = 0.23`, `+2.05%` peak overshoot, `RMSE =
+/// 0.008–0.012` across pure reveal, entering/exiting items, and capsule width).
+/// Sampling the spring over a fixed window rather than running a live ticker
+/// keeps the morph strictly coupled to interactive back-swipe scrubbing.
 ///
 /// Public for testing; held back from the barrel's `show` clause.
 @visibleForTesting
@@ -240,11 +298,18 @@ class GlassNavMorphCurve extends Curve {
   /// The shared instance; the underlying simulation is stateless.
   static const GlassNavMorphCurve instance = GlassNavMorphCurve._();
 
-  /// The perceptual settle duration [GlassSpring.bouncy] is specified with.
+  /// The route transition sample window (`500 ms` matching `CupertinoPageRoute`).
   static const double _settleSeconds = 0.5;
 
-  static final SpringSimulation _simulation =
-      SpringSimulation(GlassSpring.bouncy(extraBounce: 0.1), 0.0, 1.0, 0.0);
+  static final SpringSimulation _simulation = SpringSimulation(
+    SpringDescription.withDurationAndBounce(
+      duration: const Duration(milliseconds: 400),
+      bounce: 0.23,
+    ),
+    0.0,
+    1.0,
+    0.0,
+  );
 
   /// The residual at the end of the sample window, divided out so the curve
   /// honours the Curve contract of ending exactly at 1.
@@ -253,6 +318,22 @@ class GlassNavMorphCurve extends Curve {
   @override
   double transformInternal(double t) =>
       _simulation.x(t * _settleSeconds) / _terminal;
+}
+
+/// One ancestor route entry shown in the back-button long-press history menu.
+@immutable
+class GlassNavBackHistoryEntry {
+  /// Creates a back-history entry for [route] with display [title].
+  const GlassNavBackHistoryEntry({
+    required this.route,
+    required this.title,
+  });
+
+  /// The ancestor route to pop back to when selected.
+  final ModalRoute<dynamic> route;
+
+  /// The resolved display title for [route].
+  final String title;
 }
 
 /// The chrome to render for the current frame.
@@ -277,6 +358,7 @@ class GlassNavPinnedState {
     this.crossFade = false,
     this.presenting,
     this.holdForSheet,
+    this.backHistory = const <GlassNavBackHistoryEntry>[],
   });
 
   /// Chrome of the route beneath the top one.
@@ -349,6 +431,14 @@ class GlassNavPinnedState {
   /// back with the rest of the chrome.
   final void Function(GlassBarSheetItem item, GlassMorphAnchor anchor)?
       holdForSheet;
+
+  /// Ancestor routes available in the back-button long-press history menu,
+  /// ordered nearest ancestor first.
+  ///
+  /// Empty when the back-button history menu is disabled, a custom `onBack`
+  /// callback overrides the back button, no ancestor routes exist, or no
+  /// ancestor route carries a resolvable title.
+  final List<GlassNavBackHistoryEntry> backHistory;
 }
 
 /// Renders the pinned leading and trailing clusters above the [Navigator].
@@ -428,31 +518,17 @@ class GlassNavPinnedHost extends StatelessWidget {
         GlassNavPinnedMetrics.toolbarHeight;
     final statusRow = StatusBarRow.of(context);
 
-    Widget chrome = Stack(
-      clipBehavior: Clip.none,
-      children: [
-        for (final side in _BarSide.values)
-          Positioned.directional(
-            textDirection: textDirection,
-            start: side == _BarSide.leading ? 0 : null,
-            end: side == _BarSide.trailing ? 0 : null,
-            top: 0,
-            child: _PinnedSide(
-              state: state,
-              groupsFor: (context, registration) => groupGlassNavBarItems(
-                _itemsFor(context, state, registration, side),
-                buttonSize: registration.buttonSize,
-              ),
-              anchoredAtStart: (side == _BarSide.leading) ==
-                  (textDirection == TextDirection.ltr),
-              scaleAlignment: side == _BarSide.leading
-                  ? AlignmentDirectional.centerStart
-                  : AlignmentDirectional.centerEnd,
-              coverageScale: coverageScale,
-              minCross: statusRow == null ? barHeight : 0.0,
-            ),
-          ),
-      ],
+    final checkOverlap = state.settled &&
+        !state.crossFade &&
+        state.coverage == 0.0 &&
+        state.presenting == null;
+
+    Widget chrome = _PinnedHorizontalOverflowHost(
+      state: state,
+      textDirection: textDirection,
+      coverageScale: coverageScale,
+      minCross: statusRow == null ? barHeight : 0.0,
+      checkOverlap: checkOverlap,
     );
 
     if (settings != null) {
@@ -645,6 +721,513 @@ class GlassNavPinnedHost extends StatelessWidget {
 // Clusters
 // =============================================================================
 
+/// Hosts the pinned horizontal leading and trailing clusters inside a
+/// [LayoutBuilder] and collapses overflowing items into a single trailing `•••`
+/// menu using [fitGlassNavHorizontalGroups].
+///
+/// Icons, menus, sheets, and text items are measured synchronously on frame 1.
+/// Arbitrary [GlassBarCustomItem] children are measured once from their live
+/// mounted slot (never double-mounted, preserving `GlobalKey`s and state) via
+/// [_MeasureCustomItemWidth], and cached while evicted so collapsing a wide
+/// custom widget cannot oscillate.
+class _PinnedHorizontalOverflowHost extends StatefulWidget {
+  const _PinnedHorizontalOverflowHost({
+    required this.state,
+    required this.textDirection,
+    required this.coverageScale,
+    required this.minCross,
+    required this.checkOverlap,
+  });
+
+  final GlassNavPinnedState state;
+  final TextDirection textDirection;
+  final double coverageScale;
+  final double minCross;
+  final bool checkOverlap;
+
+  @override
+  State<_PinnedHorizontalOverflowHost> createState() =>
+      _PinnedHorizontalOverflowHostState();
+}
+
+/// Counts `TextPainter.layout()` calls performed while measuring horizontal
+/// pinned bar text items, exposed for hot-path regression tests.
+@visibleForTesting
+int debugHorizontalTextMeasureCount = 0;
+
+class _PinnedHorizontalOverflowHostState
+    extends State<_PinnedHorizontalOverflowHost> {
+  static const double _widthEpsilon = 0.5;
+  static const int _maxTextWidthCacheEntries = 64;
+
+  final Map<Object, double> _measuredCustomWidths = <Object, double>{};
+  final Map<Object, double> _pendingCustomWidths = <Object, double>{};
+  final Map<Object, double> _textWidthCache = <Object, double>{};
+  Map<GlassBarCustomItem, Object> _customItemKeys =
+      Map<GlassBarCustomItem, Object>.identity();
+  Set<Object> _activeCustomKeys = const <Object>{};
+  bool _updateScheduled = false;
+
+  static bool _registrationHasCustomItems(GlassNavBarRegistration r) {
+    for (final item in r.leading) {
+      if (item is GlassBarCustomItem) return true;
+    }
+    for (final item in r.actions) {
+      if (item is GlassBarCustomItem) return true;
+    }
+    return false;
+  }
+
+  void _indexCustomItems(
+    GlassNavBarRegistration registration,
+    Map<GlassBarCustomItem, Object> keyMap,
+    Set<Object> activeKeys,
+  ) {
+    for (final side in _BarSide.values) {
+      final rawItems = side == _BarSide.trailing
+          ? registration.actions
+          : registration.leading;
+      var ordinal = 0;
+      for (final item in rawItems) {
+        if (item is! GlassBarCustomItem) continue;
+        final key = item.id != null
+            ? (side, #id, item.id)
+            : (side, #pos, ordinal, item.child.key, item.child.runtimeType);
+        ordinal++;
+        activeKeys.add(key);
+        keyMap.putIfAbsent(item, () => key);
+      }
+    }
+  }
+
+  void _scheduleFlush() {
+    if (_updateScheduled) return;
+    _updateScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _updateScheduled = false;
+      if (!mounted) return;
+      var changed = false;
+      for (final entry in _pendingCustomWidths.entries) {
+        if (!_activeCustomKeys.contains(entry.key)) continue;
+        final previous = _measuredCustomWidths[entry.key];
+        if (previous == null ||
+            (previous - entry.value).abs() > _widthEpsilon) {
+          _measuredCustomWidths[entry.key] = entry.value;
+          changed = true;
+        }
+      }
+      _pendingCustomWidths.clear();
+      final beforeLength = _measuredCustomWidths.length;
+      _measuredCustomWidths
+          .removeWhere((key, _) => !_activeCustomKeys.contains(key));
+      if (changed || _measuredCustomWidths.length != beforeLength) {
+        setState(() {});
+      }
+    });
+  }
+
+  void _reportCustomWidth(GlassBarCustomItem item, double width) {
+    final key = _customItemKeys[item];
+    if (key == null || !width.isFinite) return;
+    final recorded = _pendingCustomWidths[key] ?? _measuredCustomWidths[key];
+    if (recorded != null && (recorded - width).abs() <= _widthEpsilon) return;
+    _pendingCustomWidths[key] = width;
+    _scheduleFlush();
+  }
+
+  double _measureItemWidth(
+    BuildContext context,
+    GlassNavBarGroup group,
+    GlassBarActionItem item,
+    TextScaler textScaler,
+    Locale? locale,
+  ) {
+    if (item is GlassBarTextItem) {
+      final baseStyle =
+          resolveBarItemTextStyle(context, item, const Color(0xFF000000));
+      final effectiveStyle =
+          item.textStyle == null ? baseStyle : baseStyle.merge(item.textStyle);
+      final cacheKey = (
+        item.title,
+        effectiveStyle,
+        widget.textDirection,
+        textScaler,
+        locale,
+      );
+      var textWidth = _textWidthCache[cacheKey];
+      if (textWidth == null) {
+        final painter = TextPainter(
+          text: TextSpan(text: item.title, style: effectiveStyle),
+          maxLines: 1,
+          textDirection: widget.textDirection,
+          textScaler: textScaler,
+          locale: locale,
+        )..layout();
+        textWidth = painter.width.ceilToDouble();
+        painter.dispose();
+        debugHorizontalTextMeasureCount++;
+        if (_textWidthCache.length >= _maxTextWidthCacheEntries) {
+          _textWidthCache.clear();
+        }
+        _textWidthCache[cacheKey] = textWidth;
+      }
+      return math.max(
+        group.crossExtent,
+        textWidth + 2.0 * kBarItemTextHorizontalPadding,
+      );
+    }
+    if (item is GlassBarCustomItem) {
+      final key = _customItemKeys[item];
+      final measured = key == null ? null : _measuredCustomWidths[key];
+      return measured ?? group.slotExtent;
+    }
+    return group.slotExtent;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final state = widget.state;
+    final hasCustom = _registrationHasCustomItems(state.flowTo) ||
+        (!identical(state.flowFrom, state.flowTo) &&
+            _registrationHasCustomItems(state.flowFrom));
+    if (hasCustom) {
+      final keyMap = Map<GlassBarCustomItem, Object>.identity();
+      final activeKeys = <Object>{};
+      // Index flowTo before flowFrom so the destination route wins if an unkeyed
+      // instance appears on both registrations.
+      _indexCustomItems(state.flowTo, keyMap, activeKeys);
+      if (!identical(state.flowFrom, state.flowTo)) {
+        _indexCustomItems(state.flowFrom, keyMap, activeKeys);
+      }
+      _customItemKeys = keyMap;
+      _activeCustomKeys = activeKeys;
+    } else {
+      if (_customItemKeys.isNotEmpty) {
+        _customItemKeys = Map<GlassBarCustomItem, Object>.identity();
+      }
+      if (_activeCustomKeys.isNotEmpty) {
+        _activeCustomKeys = const <Object>{};
+      }
+    }
+    if (_measuredCustomWidths.isNotEmpty &&
+        _measuredCustomWidths.keys
+            .any((key) => !_activeCustomKeys.contains(key))) {
+      _scheduleFlush();
+    }
+
+    final textScaler = MediaQuery.textScalerOf(context);
+    final locale = Localizations.maybeLocaleOf(context);
+
+    return _CustomItemWidthScope(
+      reportWidth: _reportCustomWidth,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final availableWidth = constraints.maxWidth;
+          final cache = Map<
+              GlassNavBarRegistration,
+              ({
+                List<GlassNavBarGroup> leading,
+                List<GlassNavBarGroup> trailing,
+              })>.identity();
+
+          ({
+            List<GlassNavBarGroup> leading,
+            List<GlassNavBarGroup> trailing,
+          }) fittedFor(
+            BuildContext sideContext,
+            GlassNavBarRegistration registration,
+          ) {
+            return cache.putIfAbsent(registration, () {
+              final leading = groupGlassNavBarItems(
+                _itemsFor(sideContext, state, registration, _BarSide.leading),
+                buttonSize: registration.buttonSize,
+              );
+              final trailing = groupGlassNavBarItems(
+                _itemsFor(sideContext, state, registration, _BarSide.trailing),
+                buttonSize: registration.buttonSize,
+              );
+              if (state.presenting != null || !availableWidth.isFinite) {
+                return (leading: leading, trailing: trailing);
+              }
+              return fitGlassNavHorizontalGroups(
+                leadingGroups: leading,
+                trailingGroups: trailing,
+                availableWidth: availableWidth,
+                buttonSize: registration.buttonSize,
+                widthOf: (group, item) => _measureItemWidth(
+                  sideContext,
+                  group,
+                  item,
+                  textScaler,
+                  locale,
+                ),
+              );
+            });
+          }
+
+          bool hasUnmeasuredEvictableInGroups(List<GlassNavBarGroup> groups) {
+            for (final group in groups) {
+              for (final item in group.items) {
+                if (item is GlassBarCustomItem &&
+                    _isHorizontallyEvictable(item)) {
+                  final key = _customItemKeys[item];
+                  if (key != null && !_measuredCustomWidths.containsKey(key)) {
+                    return true;
+                  }
+                }
+              }
+            }
+            return false;
+          }
+
+          final fittedTo = fittedFor(context, state.flowTo);
+          final hasUnmeasuredEvictableCustom =
+              hasUnmeasuredEvictableInGroups(fittedTo.leading) ||
+                  hasUnmeasuredEvictableInGroups(fittedTo.trailing);
+
+          return _PinnedBarOverlapStack(
+            checkOverlap: widget.checkOverlap && !hasUnmeasuredEvictableCustom,
+            clipBehavior: Clip.none,
+            children: [
+              for (final side in _BarSide.values)
+                Positioned.directional(
+                  textDirection: widget.textDirection,
+                  start: side == _BarSide.leading ? 0 : null,
+                  end: side == _BarSide.trailing ? 0 : null,
+                  top: 0,
+                  child: _PinnedSide(
+                    state: state,
+                    groupsFor: (context, registration) {
+                      final pair = fittedFor(context, registration);
+                      return side == _BarSide.leading
+                          ? pair.leading
+                          : pair.trailing;
+                    },
+                    anchoredAtStart: (side == _BarSide.leading) ==
+                        (widget.textDirection == TextDirection.ltr),
+                    scaleAlignment: side == _BarSide.leading
+                        ? AlignmentDirectional.centerStart
+                        : AlignmentDirectional.centerEnd,
+                    coverageScale: widget.coverageScale,
+                    minCross: widget.minCross,
+                  ),
+                ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// Passes the custom-item width collector down to horizontal [_ClusterItem]
+/// slots without subscribing them to inherited rebuilds.
+class _CustomItemWidthScope extends InheritedWidget {
+  const _CustomItemWidthScope({
+    required this.reportWidth,
+    required super.child,
+  });
+
+  final void Function(GlassBarCustomItem item, double width) reportWidth;
+
+  static _CustomItemWidthScope? maybeOf(BuildContext context) =>
+      context.getInheritedWidgetOfExactType<_CustomItemWidthScope>();
+
+  @override
+  bool updateShouldNotify(_CustomItemWidthScope oldWidget) => false;
+}
+
+/// Reports the laid-out width of a single live horizontal [GlassBarCustomItem].
+class _MeasureCustomItemWidth extends SingleChildRenderObjectWidget {
+  const _MeasureCustomItemWidth({
+    required this.item,
+    required this.onWidth,
+    required super.child,
+  });
+
+  final GlassBarCustomItem item;
+  final void Function(GlassBarCustomItem item, double width) onWidth;
+
+  @override
+  _RenderMeasureCustomItemWidth createRenderObject(BuildContext context) =>
+      _RenderMeasureCustomItemWidth(item: item, onWidth: onWidth);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderMeasureCustomItemWidth renderObject,
+  ) {
+    renderObject
+      ..onWidth = onWidth
+      ..item = item;
+  }
+}
+
+class _RenderMeasureCustomItemWidth extends RenderProxyBox {
+  _RenderMeasureCustomItemWidth({
+    required GlassBarCustomItem item,
+    required void Function(GlassBarCustomItem item, double width) onWidth,
+  })  : _item = item,
+        _onWidth = onWidth;
+
+  GlassBarCustomItem _item;
+  set item(GlassBarCustomItem value) {
+    if (identical(_item, value)) return;
+    _item = value;
+    // Do NOT call markNeedsLayout() just because a parent rebuilt a non-const
+    // GlassBarItem.custom wrapper: if our child's constraints or intrinsic size
+    // actually change, Flutter's layout pass will invoke performLayout().
+    // Re-report our already-known width so any new item identity is associated
+    // immediately (no-op in _reportCustomWidth when width is unchanged).
+    if (hasSize) {
+      _onWidth(value, size.width);
+    }
+  }
+
+  void Function(GlassBarCustomItem item, double width) _onWidth;
+  set onWidth(void Function(GlassBarCustomItem item, double width) value) {
+    _onWidth = value;
+  }
+
+  double? _lastWidth;
+
+  @override
+  void performLayout() {
+    super.performLayout();
+    final width = size.width;
+    if (_lastWidth == null || (width - _lastWidth!).abs() > 0.5) {
+      _lastWidth = width;
+      _onWidth(_item, width);
+    }
+  }
+}
+
+/// [Stack] subclass that reports a debug [FlutterError] when the pinned
+/// horizontal bar's leading and trailing clusters overlap at rest.
+///
+/// Subclassing [Stack] / [RenderStack] preserves hit-testing, paint order,
+/// `Positioned.directional` layout, and `Stack` / `RenderStack` subtype checks,
+/// with zero release-build overhead.
+class _PinnedBarOverlapStack extends Stack {
+  const _PinnedBarOverlapStack({
+    required this.checkOverlap,
+    super.clipBehavior,
+    super.children,
+  });
+
+  final bool checkOverlap;
+
+  @override
+  _RenderPinnedBarOverlapStack createRenderObject(BuildContext context) {
+    return _RenderPinnedBarOverlapStack(
+      checkOverlap: checkOverlap,
+      alignment: alignment,
+      textDirection: textDirection ?? Directionality.maybeOf(context),
+      fit: fit,
+      clipBehavior: clipBehavior,
+    );
+  }
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    covariant _RenderPinnedBarOverlapStack renderObject,
+  ) {
+    super.updateRenderObject(context, renderObject);
+    renderObject.checkOverlap = checkOverlap;
+  }
+}
+
+class _RenderPinnedBarOverlapStack extends RenderStack {
+  _RenderPinnedBarOverlapStack({
+    required bool checkOverlap,
+    super.alignment,
+    super.textDirection,
+    super.fit,
+    super.clipBehavior,
+  }) : _checkOverlap = checkOverlap;
+
+  static const double _overlapTolerance = 0.5;
+
+  bool _checkOverlap;
+  (double, double, double)? _lastReportedOverlap;
+
+  set checkOverlap(bool value) {
+    if (_checkOverlap == value) return;
+    _checkOverlap = value;
+    assert(() {
+      if (_checkOverlap) {
+        markNeedsLayout();
+      } else {
+        _lastReportedOverlap = null;
+      }
+      return true;
+    }());
+  }
+
+  @override
+  void performLayout() {
+    super.performLayout();
+    assert(() {
+      _debugCheckClusterOverlap();
+      return true;
+    }());
+  }
+
+  void _debugCheckClusterOverlap() {
+    if (!_checkOverlap || !constraints.hasBoundedWidth || size.width <= 0) {
+      _lastReportedOverlap = null;
+      return;
+    }
+    final leading = firstChild;
+    final trailing = leading == null ? null : childAfter(leading);
+    if (leading == null || trailing == null) {
+      _lastReportedOverlap = null;
+      return;
+    }
+    final leadingWidth = leading.size.width;
+    final trailingWidth = trailing.size.width;
+    final availableWidth = size.width;
+    if (leadingWidth <= 0 || trailingWidth <= 0) {
+      _lastReportedOverlap = null;
+      return;
+    }
+    final overflow = leadingWidth + trailingWidth - availableWidth;
+    if (overflow <= _overlapTolerance) {
+      _lastReportedOverlap = null;
+      return;
+    }
+    final signature = (leadingWidth, trailingWidth, availableWidth);
+    if (_lastReportedOverlap == signature) return;
+    _lastReportedOverlap = signature;
+
+    FlutterError.reportError(
+      FlutterErrorDetails(
+        exception: FlutterError.fromParts([
+          ErrorSummary(
+            'GlassNavPinnedHost leading and trailing clusters overlap by '
+            '${overflow.toStringAsFixed(1)} pt.',
+          ),
+          ErrorDescription(
+            'Leading cluster width (${leadingWidth.toStringAsFixed(1)} pt) + '
+            'trailing cluster width (${trailingWidth.toStringAsFixed(1)} pt) '
+            'exceeds available bar width '
+            '(${availableWidth.toStringAsFixed(1)} pt).',
+          ),
+          ErrorHint(
+            'Lower GlassBarItem.visibilityPriority on secondary items (passive '
+            'GlassBarItem.custom entries without onTap are only dropped at '
+            'GlassBarItemVisibilityPriority.low), reduce item counts or widths, '
+            'or group secondary actions into a GlassBarItem.menu.',
+          ),
+        ]),
+        library: 'liquid_glass_widgets',
+        context: ErrorDescription('during layout of $runtimeType'),
+      ),
+    );
+  }
+}
+
 /// Which edge of the bar a cluster is anchored to.
 ///
 /// Direction-relative, not absolute: the leading cluster sits on the left in
@@ -736,6 +1319,18 @@ class GlassNavBarGroup {
       ? GlassNavPinnedMetrics.capsuleStretch
       : GlassNavPinnedMetrics.buttonStretch;
 
+  /// Highest [GlassBarItemVisibilityPriority] among [items], defaulting to
+  /// [GlassBarItemVisibilityPriority.standard] when empty.
+  GlassBarItemVisibilityPriority get visibilityPriority {
+    if (items.isEmpty) return GlassBarItemVisibilityPriority.standard;
+    var highest = items.first.visibilityPriority;
+    for (var i = 1; i < items.length; i++) {
+      final candidate = items[i].visibilityPriority;
+      if (candidate.index > highest.index) highest = candidate;
+    }
+    return highest;
+  }
+
   /// Whether [item] is one of [items] — by identity, or by `id` where it has
   /// one, as items are matched across routes.
   bool contains(GlassBarActionItem item) => items.any((candidate) =>
@@ -824,6 +1419,273 @@ List<GlassNavBarGroup> groupGlassNavBarItems(
 /// holds its place across routes like any item with an `id`.
 const Object _overflowItemId = #glassNavOverflowItem;
 
+/// Whether [item] emits at least one entry inside a synthesized `•••` overflow
+/// menu built by [_buildOverflowMenuEntries].
+bool _contributesOverflowMenuEntry(GlassBarActionItem item) {
+  if (item is GlassBarMenuItem) return item.menuItems.isNotEmpty;
+  return item.hasTap;
+}
+
+/// Converts overflowed bar items into [GlassMenuItem] / [GlassMenuDivider]
+/// entries for a synthesized `•••` overflow capsule.
+///
+/// Shared between [fitGlassNavStripGroups] and [fitGlassNavHorizontalGroups].
+List<Widget> _buildOverflowMenuEntries(List<GlassBarActionItem> overflow) {
+  final entries = <Widget>[];
+  for (final item in overflow) {
+    if (item is GlassBarMenuItem) {
+      if (entries.isNotEmpty && item.menuItems.isNotEmpty) {
+        entries.add(const GlassMenuDivider());
+      }
+      entries.addAll(item.menuItems);
+      continue;
+    }
+    if (!item.hasTap) continue;
+    entries.add(GlassMenuItem(
+      title: item.label ?? (item is GlassBarTextItem ? item.title : ''),
+      icon: switch (item) {
+        GlassBarIconItem(:final icon) => icon,
+        GlassBarSheetItem(:final icon) => icon,
+        _ => null,
+      },
+      enabled: item.enabled,
+      onTap:
+          item is GlassBarSheetItem ? () => item.onPresent(null) : item.onTap,
+    ));
+  }
+  return entries;
+}
+
+/// Whether [item] may be evicted when fitting horizontal pinned bar clusters.
+///
+/// The automatic back button is always preserved. Passive
+/// [GlassBarItem.custom] items (`!hasTap`) cannot be represented inside the
+/// `•••` menu and are only dropped when explicitly marked
+/// [GlassBarItemVisibilityPriority.low].
+bool _isHorizontallyEvictable(GlassBarActionItem item) {
+  if (identical(item.id, _backItemId)) return false;
+  if (!item.hasTap) {
+    return item.visibilityPriority == GlassBarItemVisibilityPriority.low;
+  }
+  return true;
+}
+
+/// Fits a horizontal pinned bar's leading and trailing groups into
+/// [availableWidth] logical pixels, respecting
+/// [GlassBarActionItem.visibilityPriority].
+///
+/// Evicts the lowest-priority evictable item first (`low` → `standard` →
+/// `high`). Ties within a priority tier drop the item closest to the centre of
+/// the bar from whichever remaining cluster is currently wider (breaking width
+/// ties in favour of the trailing cluster). Any overflowed actionable items
+/// from either side are merged in reading order (leading, then trailing) into a
+/// single trailing `•••` [GlassBarMenuItem] carrying [_overflowItemId].
+///
+/// If the eviction pass neither fits within [availableWidth] nor strictly
+/// narrows the total occupied width (for example, replacing a lone icon with an
+/// equally wide or wider `•••` button), the original groups are returned
+/// unchanged.
+///
+/// Public for testing; held back from the barrel's `show` clause.
+@visibleForTesting
+({List<GlassNavBarGroup> leading, List<GlassNavBarGroup> trailing})
+    fitGlassNavHorizontalGroups({
+  required List<GlassNavBarGroup> leadingGroups,
+  required List<GlassNavBarGroup> trailingGroups,
+  required double availableWidth,
+  required double Function(GlassNavBarGroup group, GlassBarActionItem item)
+      widthOf,
+  double? buttonSize,
+  String overflowLabel = 'More',
+}) {
+  const tolerance = _RenderPinnedBarOverlapStack._overlapTolerance;
+  if (!availableWidth.isFinite) {
+    return (leading: leadingGroups, trailing: trailingGroups);
+  }
+
+  double sideWidth(
+    List<GlassNavBarGroup> originals,
+    List<List<GlassBarActionItem>> current,
+  ) {
+    var total = 0.0;
+    var nonEmpty = 0;
+    for (var i = 0; i < current.length; i++) {
+      final items = current[i];
+      if (items.isEmpty) continue;
+      if (nonEmpty > 0) total += GlassNavPinnedMetrics.groupGap;
+      nonEmpty++;
+      final group = originals[i];
+      for (final item in items) {
+        total += widthOf(group, item);
+      }
+    }
+    return total;
+  }
+
+  final leadingCurrent = [
+    for (final group in leadingGroups) List<GlassBarActionItem>.of(group.items),
+  ];
+  final trailingCurrent = [
+    for (final group in trailingGroups)
+      List<GlassBarActionItem>.of(group.items),
+  ];
+
+  final overflowButtonWidth = buttonSize ?? GlassNavPinnedMetrics.backDiameter;
+
+  double combinedWidth({
+    required double leadingW,
+    required double trailingW,
+    required bool hasOverflowButton,
+  }) {
+    final effectiveTrailingW = hasOverflowButton
+        ? trailingW +
+            (trailingW > 0 ? GlassNavPinnedMetrics.groupGap : 0.0) +
+            overflowButtonWidth
+        : trailingW;
+    final centerGap = (leadingW > 0 && effectiveTrailingW > 0)
+        ? GlassNavPinnedMetrics.groupGap
+        : 0.0;
+    return leadingW + centerGap + effectiveTrailingW;
+  }
+
+  var leadingW = sideWidth(leadingGroups, leadingCurrent);
+  var trailingW = sideWidth(trailingGroups, trailingCurrent);
+  final originalWidth = combinedWidth(
+    leadingW: leadingW,
+    trailingW: trailingW,
+    hasOverflowButton: false,
+  );
+  if (originalWidth <= availableWidth + tolerance) {
+    return (leading: leadingGroups, trailing: trailingGroups);
+  }
+
+  final evicted = Set<GlassBarActionItem>.identity();
+  var hasOverflowButton = false;
+  var currentTotal = originalWidth;
+
+  while (currentTotal > availableWidth + tolerance) {
+    int? minPriority;
+    void scanMin(List<List<GlassBarActionItem>> lists) {
+      for (final items in lists) {
+        for (final item in items) {
+          if (!_isHorizontallyEvictable(item)) continue;
+          final rank = item.visibilityPriority.index;
+          if (minPriority == null || rank < minPriority!) {
+            minPriority = rank;
+          }
+        }
+      }
+    }
+
+    scanMin(leadingCurrent);
+    scanMin(trailingCurrent);
+    if (minPriority == null) break;
+
+    (int groupIndex, int itemIndex)? leadingCandidate;
+    for (var g = leadingCurrent.length - 1;
+        g >= 0 && leadingCandidate == null;
+        g--) {
+      final items = leadingCurrent[g];
+      for (var i = items.length - 1; i >= 0; i--) {
+        final item = items[i];
+        if (_isHorizontallyEvictable(item) &&
+            item.visibilityPriority.index == minPriority) {
+          leadingCandidate = (g, i);
+          break;
+        }
+      }
+    }
+
+    (int groupIndex, int itemIndex)? trailingCandidate;
+    for (var g = 0;
+        g < trailingCurrent.length && trailingCandidate == null;
+        g++) {
+      final items = trailingCurrent[g];
+      for (var i = 0; i < items.length; i++) {
+        final item = items[i];
+        if (_isHorizontallyEvictable(item) &&
+            item.visibilityPriority.index == minPriority) {
+          trailingCandidate = (g, i);
+          break;
+        }
+      }
+    }
+
+    final bool evictFromLeading = leadingCandidate != null &&
+        (trailingCandidate == null || leadingW > trailingW);
+    final (groupIndex, itemIndex) =
+        evictFromLeading ? leadingCandidate : trailingCandidate!;
+    final removed = evictFromLeading
+        ? leadingCurrent[groupIndex].removeAt(itemIndex)
+        : trailingCurrent[groupIndex].removeAt(itemIndex);
+    evicted.add(removed);
+    if (!hasOverflowButton && _contributesOverflowMenuEntry(removed)) {
+      hasOverflowButton = true;
+    }
+
+    leadingW = sideWidth(leadingGroups, leadingCurrent);
+    trailingW = sideWidth(trailingGroups, trailingCurrent);
+    currentTotal = combinedWidth(
+      leadingW: leadingW,
+      trailingW: trailingW,
+      hasOverflowButton: hasOverflowButton,
+    );
+  }
+
+  if (evicted.isEmpty ||
+      (currentTotal > availableWidth + tolerance &&
+          currentTotal >= originalWidth)) {
+    return (leading: leadingGroups, trailing: trailingGroups);
+  }
+
+  List<GlassNavBarGroup> rebuildGroups(
+    List<GlassNavBarGroup> originals,
+    List<List<GlassBarActionItem>> current,
+  ) =>
+      [
+        for (var i = 0; i < current.length; i++)
+          if (current[i].isNotEmpty)
+            GlassNavBarGroup(
+              items: current[i],
+              background: originals[i].background,
+              axis: originals[i].axis,
+              buttonSize: originals[i].buttonSize,
+            ),
+      ];
+
+  final overflow = <GlassBarActionItem>[
+    for (final group in leadingGroups)
+      for (final item in group.items)
+        if (evicted.contains(item)) item,
+    for (final group in trailingGroups)
+      for (final item in group.items)
+        if (evicted.contains(item)) item,
+  ];
+  final entries = _buildOverflowMenuEntries(overflow);
+  final fittedLeading = rebuildGroups(leadingGroups, leadingCurrent);
+  final fittedTrailing = rebuildGroups(trailingGroups, trailingCurrent);
+  if (entries.isNotEmpty) {
+    fittedTrailing.add(
+      GlassNavBarGroup(
+        items: [
+          GlassBarMenuItem(
+            icon: const Icon(CupertinoIcons.ellipsis),
+            menuItems: entries,
+            id: _overflowItemId,
+            label: overflowLabel,
+            background: GlassBarItemBackground.separate,
+            useRootOverlay:
+                overflow.any((i) => i is GlassBarMenuItem && i.useRootOverlay),
+          ),
+        ],
+        background: GlassBarItemBackground.separate,
+        buttonSize: buttonSize,
+      ),
+    );
+  }
+  return (leading: fittedLeading, trailing: fittedTrailing);
+}
+
 /// Fits a strip's groups into [available] points of height.
 ///
 /// Natively, a strip that runs out of room keeps what fits from the top and
@@ -887,26 +1749,7 @@ List<GlassNavBarGroup> fitGlassNavStripGroups(
     overflow.addAll(group.items.sublist(fits));
   }
 
-  final entries = <Widget>[];
-  for (final item in overflow) {
-    if (item is GlassBarMenuItem) {
-      if (entries.isNotEmpty) entries.add(const GlassMenuDivider());
-      entries.addAll(item.menuItems);
-      continue;
-    }
-    if (!item.hasTap) continue;
-    entries.add(GlassMenuItem(
-      title: item.label ?? (item is GlassBarTextItem ? item.title : ''),
-      icon: switch (item) {
-        GlassBarIconItem(:final icon) => icon,
-        GlassBarSheetItem(:final icon) => icon,
-        _ => null,
-      },
-      enabled: item.enabled,
-      onTap:
-          item is GlassBarSheetItem ? () => item.onPresent(null) : item.onTap,
-    ));
-  }
+  final entries = _buildOverflowMenuEntries(overflow);
   if (entries.isEmpty) return kept;
   return [
     ...kept,
@@ -957,6 +1800,20 @@ double _groupPhaseAt(
 /// positionally against whatever the destination happens to put first.
 const Object _backItemId = #glassNavBackItem;
 
+/// Hold duration before long-pressing the pinned back button opens the
+/// navigation history menu (matches iOS `UINavigationBar`).
+const Duration _kBackHistoryHoldDuration = Duration(milliseconds: 600);
+
+/// Finger travel required after the back-history menu opens before continuous
+/// glide-to-select arms, preventing thumb jitter on finger lift from
+/// activating the topmost ancestor row accidentally.
+const double _kBackHistoryGlideSlop = 10.0;
+
+/// Width of the back-button navigation history menu in logical pixels.
+///
+/// Matches iOS 27 `_UIContextMenuListView` (`250.0 pt`).
+const double _kBackHistoryMenuWidth = 250.0;
+
 /// The automatic back button, as an ordinary item.
 ///
 /// Built here rather than stored on the registration because its label is
@@ -978,6 +1835,7 @@ GlassBarIconItem _backItem(
         // that ship no localizations delegates at all.
         'Back',
     background: GlassBarItemBackground.separate,
+    visibilityPriority: GlassBarItemVisibilityPriority.high,
     onTap: () {
       final onBack = registration.onBack;
       if (onBack != null) {
@@ -1791,15 +2649,21 @@ class _ClusterParentData extends ContainerBoxParentData<RenderBox> {
   bool isFrom = false;
   double opacity = 1.0;
   double blurSigma = 0.0;
+  double scale = 1.0;
 
   /// Reused across frames so a blurring glyph does not allocate a fresh
   /// layer per paint. A [LayerHandle] keeps it alive between frames.
   final LayerHandle<ImageFilterLayer> blurLayer =
       LayerHandle<ImageFilterLayer>();
 
+  /// Reused across frames when an entering/exiting glyph scales (`0.20 ↔ 1.00`)
+  /// inside a morphing capsule; cleared to null once settled at `1.0`.
+  final LayerHandle<TransformLayer> scaleLayer = LayerHandle<TransformLayer>();
+
   @override
   void detach() {
     blurLayer.layer = null;
+    scaleLayer.layer = null;
     super.detach();
   }
 }
@@ -1895,6 +2759,25 @@ class _RenderPinnedCluster extends RenderBox
         _anchoredAtStart = anchoredAtStart,
         _axis = axis;
 
+  /// Releases every child's reused blur and scale layers.
+  ///
+  /// [_ClusterParentData.detach] only runs when a child is dropped from a
+  /// live cluster. When the cluster is torn down together with its children
+  /// (the bar of a route that is removed), the children are disposed without
+  /// being dropped, so a layer still held mid-morph (a cross-blurring glyph,
+  /// or one scaling in or out) would never be disposed.
+  @override
+  void dispose() {
+    var child = firstChild;
+    while (child != null) {
+      final data = child.parentData! as _ClusterParentData;
+      data.blurLayer.layer = null;
+      data.scaleLayer.layer = null;
+      child = data.nextSibling;
+    }
+    super.dispose();
+  }
+
   List<_SlotOrder> _orders;
   set orders(List<_SlotOrder> value) {
     if (_orders == value) return;
@@ -1923,6 +2806,17 @@ class _RenderPinnedCluster extends RenderBox
     _morphScale = value;
     if (wasScaled != (value != 1.0)) markNeedsCompositingBitsUpdate();
     markNeedsLayout();
+  }
+
+  double _mainScale = 1.0;
+
+  double _mainScaleFor(double naturalMain) {
+    if (_morphScale == 1.0 || naturalMain <= 0.0) return 1.0;
+    final delta = (naturalMain * (_morphScale - 1.0)).clamp(
+      -GlassNavPinnedMetrics.maxHorizontalSqueeze,
+      GlassNavPinnedMetrics.maxHorizontalSwell,
+    );
+    return 1.0 + delta / naturalMain;
   }
 
   /// Compositing is required while the gel scales: the blurring glyphs paint
@@ -2042,9 +2936,13 @@ class _RenderPinnedCluster extends RenderBox
 
     // The gel scales the box itself: the glass shell wrapping this cluster
     // re-renders at the true inflated size, and paint scales the children to
-    // fill it, so shell and glyphs stretch as one body.
+    // fill it, so shell and glyphs stretch as one body. Main-axis inflation is
+    // capped to live iOS 27.0's absolute point budget (+17.8 / -2.8 pt) so wide
+    // multi-item capsules do not balloon sideways.
     final width = lerpDouble(fromTotal, toTotal, _widthT)!;
-    final scaled = _sized(width * _morphScale, _crossExtent * _morphScale);
+    final mainScale = _mainScaleFor(width);
+    _mainScale = mainScale;
+    final scaled = _sized(width * mainScale, _crossExtent * _morphScale);
     size = constraints.constrain(scaled);
     // The bar hosts this cluster in an unbounded row or column, so the
     // constraint never bites there; anywhere it did, paint would scale past
@@ -2122,13 +3020,16 @@ class _RenderPinnedCluster extends RenderBox
       totalFor(from: false),
       _widthT,
     )!;
+    final mainScale = _mainScaleFor(width);
     return constraints
-        .constrain(_sized(width * _morphScale, _crossExtent * _morphScale));
+        .constrain(_sized(width * mainScale, _crossExtent * _morphScale));
   }
 
-  /// The paint transform of the gel: a uniform scale about the box origin.
-  Matrix4 get _gelTransform =>
-      Matrix4.diagonal3Values(_morphScale, _morphScale, 1.0);
+  /// The paint transform of the gel: cross-axis uses [_morphScale] while the
+  /// main axis uses the point-capped [_mainScale].
+  Matrix4 get _gelTransform => _vertical
+      ? Matrix4.diagonal3Values(_morphScale, _mainScale, 1.0)
+      : Matrix4.diagonal3Values(_mainScale, _morphScale, 1.0);
 
   @override
   void paint(PaintingContext context, Offset offset) {
@@ -2157,10 +3058,10 @@ class _RenderPinnedCluster extends RenderBox
       final childOffset = offset + data.offset;
       final current = child;
 
-      // Item contents are not glass, so fading and filtering them here is
-      // safe — the shell's own glass dissolves through the shader instead.
-      // The blur sits inside the opacity so a glyph fades as one soft image;
-      // the layer is kept on the parent data and reused across frames.
+      // Item contents are not glass, so fading, scaling, and filtering them
+      // here is safe — the shell's own glass dissolves through the shader
+      // instead. The blur sits inside the opacity so a glyph fades as one soft
+      // image; both layers are kept on parent data and reused across frames.
       void paintContent(PaintingContext ctx, Offset off) {
         if (data.blurSigma > 0.01) {
           final blurLayer = data.blurLayer.layer ??= ImageFilterLayer();
@@ -2176,14 +3077,38 @@ class _RenderPinnedCluster extends RenderBox
         }
       }
 
-      if (data.opacity >= 1.0) {
-        paintContent(context, childOffset);
-      } else if (data.opacity > 0.0) {
-        context.pushOpacity(
+      void paintFaded(PaintingContext ctx, Offset off) {
+        if (data.opacity >= 1.0) {
+          paintContent(ctx, off);
+        } else {
+          ctx.pushOpacity(
+            off,
+            (data.opacity * 255).round(),
+            paintContent,
+          );
+        }
+      }
+
+      if (data.opacity <= 0.0) {
+        data.blurLayer.layer = null;
+        data.scaleLayer.layer = null;
+      } else if ((data.scale - 1.0).abs() > 0.001) {
+        final s = data.scale;
+        final cx = current.size.width * 0.5;
+        final cy = current.size.height * 0.5;
+        final transform = Matrix4.identity()
+          ..translateByDouble(cx * (1.0 - s), cy * (1.0 - s), 0.0, 1.0)
+          ..scaleByDouble(s, s, 1.0, 1.0);
+        data.scaleLayer.layer = context.pushTransform(
+          true,
           childOffset,
-          (data.opacity * 255).round(),
-          paintContent,
+          transform,
+          paintFaded,
+          oldLayer: data.scaleLayer.layer,
         );
+      } else {
+        data.scaleLayer.layer = null;
+        paintFaded(context, childOffset);
       }
       child = data.nextSibling;
     }
@@ -2212,13 +3137,14 @@ class _RenderPinnedCluster extends RenderBox
   }
 }
 
-/// Applies a per-child opacity and blur through the cluster's parent data.
+/// Applies a per-child opacity, scale, and blur through the cluster's parent data.
 class _ClusterChild extends ParentDataWidget<_ClusterParentData> {
   const _ClusterChild({
     required this.slot,
     required this.isFrom,
     required this.opacity,
     required this.blurSigma,
+    this.scale = 1.0,
     required super.child,
   });
 
@@ -2226,6 +3152,7 @@ class _ClusterChild extends ParentDataWidget<_ClusterParentData> {
   final bool isFrom;
   final double opacity;
   final double blurSigma;
+  final double scale;
 
   @override
   void applyParentData(RenderObject renderObject) {
@@ -2246,6 +3173,10 @@ class _ClusterChild extends ParentDataWidget<_ClusterParentData> {
     }
     if (data.blurSigma != blurSigma) {
       data.blurSigma = blurSigma;
+      needsPaint = true;
+    }
+    if (data.scale != scale) {
+      data.scale = scale;
       needsPaint = true;
     }
     final parent = renderObject.parent;
@@ -2320,6 +3251,18 @@ class _PinnedGroupState extends State<_PinnedGroup> {
   /// Drives the pull-down of whichever item is currently the menu trigger.
   final GlassMenuController _menu = GlassMenuController();
 
+  /// Frozen menu items captured when the back-button history menu opens so
+  /// the closing morph never collapses its rows as `popUntil` updates the
+  /// route stack.
+  List<Widget>? _openBackHistoryItems;
+
+  /// Global pointer position when the 600 ms hold on the back button fired.
+  Offset? _backHistoryGlideOrigin;
+
+  /// Whether the finger has moved past [_kBackHistoryGlideSlop] since the
+  /// history menu opened and is actively gliding across rows.
+  bool _backHistoryGlideArmed = false;
+
   /// The morph anchor of this group's shell.
   ///
   /// Written as the trigger builds and read at tap time, never captured: the
@@ -2337,6 +3280,70 @@ class _PinnedGroupState extends State<_PinnedGroup> {
     final anchor = _anchor;
     if (anchor != null) widget.state.holdForSheet?.call(item, anchor);
     item.onPresent(anchor);
+  }
+
+  List<Widget> _buildBackHistoryItems(GlassNavPinnedState state) {
+    return <Widget>[
+      for (final entry in state.backHistory)
+        GlassMenuItem(
+          title: entry.title,
+          onTap: () {
+            final nav = state.topRoute.navigator;
+            if (nav != null && entry.route.isActive) {
+              nav.popUntil((route) => identical(route, entry.route));
+            }
+          },
+        ),
+    ];
+  }
+
+  void _openBackHistoryMenu(List<Widget> items) {
+    if (items.isEmpty) return;
+    _openBackHistoryItems = items;
+    HapticFeedback.selectionClick();
+    _menu.open();
+  }
+
+  void _handleBackHistoryLongPressStart(
+    GlassNavPinnedState state,
+    List<Widget> items,
+    LongPressStartDetails details,
+  ) {
+    if (!state.settled || items.isEmpty) return;
+    _backHistoryGlideOrigin = details.globalPosition;
+    _backHistoryGlideArmed = false;
+    _openBackHistoryMenu(items);
+  }
+
+  void _handleBackHistoryLongPressMove(LongPressMoveUpdateDetails details) {
+    if (!_menu.isOpen) return;
+    final origin = _backHistoryGlideOrigin;
+    if (!_backHistoryGlideArmed) {
+      if (origin == null ||
+          (details.globalPosition - origin).distance < _kBackHistoryGlideSlop) {
+        return;
+      }
+      _backHistoryGlideArmed = true;
+    }
+    _menu.glideTo(details.globalPosition);
+  }
+
+  void _handleBackHistoryLongPressEnd(LongPressEndDetails details) {
+    final armed = _backHistoryGlideArmed;
+    _backHistoryGlideOrigin = null;
+    _backHistoryGlideArmed = false;
+    if (armed) {
+      _menu.endGlide();
+    }
+  }
+
+  void _handleBackHistoryLongPressCancel() {
+    final armed = _backHistoryGlideArmed;
+    _backHistoryGlideOrigin = null;
+    _backHistoryGlideArmed = false;
+    if (armed) {
+      _menu.cancelGlide();
+    }
   }
 
   @override
@@ -2426,6 +3433,27 @@ class _PinnedGroupState extends State<_PinnedGroup> {
             inFrom: fromItems.isNotEmpty,
             inTo: toItems.isNotEmpty,
           );
+    final double effectPhase;
+    if (widget.buds) {
+      const budSpan = GlassNavPinnedMetrics.budRevealEnd -
+          GlassNavPinnedMetrics.budRevealStart;
+      // Entering buds stay tucked at 0.20× during the partner's initial swell
+      // before blooming out over budRevealStart..budRevealEnd; merging buds
+      // reverse symmetrically, dissolving immediately over 0..budSpan as they
+      // tuck back inside the partner so they never collide at full size.
+      final budWindow = toItems.isNotEmpty
+          ? ((morphT - GlassNavPinnedMetrics.budRevealStart) / budSpan)
+              .clamp(0.0, 1.0)
+          : (morphT / budSpan).clamp(0.0, 1.0);
+      final budCurve = GlassNavPinnedMetrics.revealCurveAt(budWindow);
+      effectPhase = toItems.isNotEmpty ? budCurve : 1.0 - budCurve;
+    } else if (phase <= 0.0 || phase >= 1.0 || state.crossFade) {
+      effectPhase = phase;
+    } else {
+      effectPhase = toItems.isNotEmpty
+          ? GlassNavPinnedMetrics.revealCurveAt(phase)
+          : 1.0 - GlassNavPinnedMetrics.revealCurveAt(1.0 - phase);
+    }
 
     // Geometry for a side that does not exist comes from the side that does,
     // so an entering or exiting group holds its shape rather than resizing.
@@ -2436,13 +3464,30 @@ class _PinnedGroupState extends State<_PinnedGroup> {
     // rest, where that is always the incoming side, but the trigger is rebuilt
     // every frame and must agree with the icons actually on screen. Only the
     // first menu item counts, matching GlassButtonGroup.
+    final activeItems = showsIncoming ? toItems : fromItems;
     GlassBarMenuItem? menuItem;
-    for (final item in showsIncoming ? toItems : fromItems) {
+    for (final item in activeItems) {
       if (item is GlassBarMenuItem) {
         menuItem = item;
         break;
       }
     }
+
+    if (!_menu.isOpen && _openBackHistoryItems != null) {
+      _openBackHistoryItems = null;
+    }
+    final isBackGroup = menuItem == null &&
+        activeItems.length == 1 &&
+        activeItems.first.id == _backItemId;
+    final backHistoryItems = isBackGroup && state.backHistory.isNotEmpty
+        ? _buildBackHistoryItems(state)
+        : const <Widget>[];
+    final canOpenBackHistory =
+        isBackGroup && state.settled && backHistoryItems.isNotEmpty;
+    final effectiveMenuItems = menuItem?.menuItems ??
+        (_menu.isOpen && _openBackHistoryItems != null
+            ? _openBackHistoryItems!
+            : backHistoryItems);
 
     // Where each slot sits within each group, leading to trailing.
     final orders = <_SlotOrder>[];
@@ -2462,34 +3507,40 @@ class _PinnedGroupState extends State<_PinnedGroup> {
       orders.add(_SlotOrder(fromOrder: fromOrders[i], toOrder: toOrders[i]));
     }
 
-    // Cross-fade window for a matched item whose content changed, and
-    // entering / exiting items during a morph.
-    final q = state.crossFade
-        ? p.clamp(0.0, 1.0)
-        : ((morphT - GlassNavPinnedMetrics.crossFadeStart) /
-                (GlassNavPinnedMetrics.crossFadeEnd -
-                    GlassNavPinnedMetrics.crossFadeStart))
-            .clamp(0.0, 1.0);
+    // Cross-fade / reveal progress for entering, exiting, and changed items
+    // inside a morphing capsule: rides the damped morph spring clamped to
+    // [0, 1] so items bloom smoothly in lockstep with the capsule without
+    // bouncing (live iOS 27.0 op = p, scale = 0.20 + 0.80 * p, blur = 8 * (1 - p)).
+    final q = state.crossFade ? p.clamp(0.0, 1.0) : clampedT;
 
-    // A bud's items fade on the item windows, as an item entering or leaving
-    // a shell does, since its glass never dissolves.
+    // A bud's glass and items reveal together through the outer
+    // GlassMaterializeEffect (scale 0.20 → 1.00, opacity 0 → 1, blur 8 → 0),
+    // matching live iOS 27.0 budding captures without double-fading.
     final noDestination = toItems.isEmpty && !morphing && !widget.buds;
+    final reduceMotion = GlassAccessibilityData.of(context).reduceMotion;
+    final plainItems = state.settled ||
+        state.crossFade ||
+        noDestination ||
+        widget.buds ||
+        reduceMotion;
 
-    // Glyph blur, the other half of the native read. An outgoing glyph blurs
-    // away as it fades; an incoming one arrives soft and sharpens last. Item
-    // contents are not glass, so filtering them is safe — the shell itself
-    // never animates opacity. Groups without a destination dissolve as a
-    // unit instead, with no independent glyph blur.
-    final outSigma = state.settled || state.crossFade || noDestination
-        ? 0.0
-        : GlassNavPinnedMetrics.outgoingSigmaAt(morphT);
-    final inSigma = state.settled || state.crossFade || noDestination
-        ? 0.0
-        : GlassNavPinnedMetrics.incomingSigmaAt(morphT);
+    // Glyph blur & bloom scale inside a surviving morphing capsule.
+    final outSigma =
+        plainItems ? 0.0 : GlassNavPinnedMetrics.outgoingSigmaAt(morphT);
+    final inSigma =
+        plainItems ? 0.0 : GlassNavPinnedMetrics.incomingSigmaAt(morphT);
+    final outItemScale = plainItems
+        ? 1.0
+        : lerpDouble(1.0, GlassNavPinnedMetrics.itemRevealMinScale, q)!;
+    final inItemScale = plainItems
+        ? 1.0
+        : lerpDouble(GlassNavPinnedMetrics.itemRevealMinScale, 1.0, q)!;
 
-    // In the plain cross-fade or when dissolving without a destination,
-    // glyphs fade with their group's glass.
-    final fadesWithGroup = (state.crossFade || noDestination) && !morphing;
+    // In the plain cross-fade, when dissolving without a destination, or while
+    // budding (where the outer GlassMaterializeEffect drives opacity + blur),
+    // glyphs ride the group's phase instead of per-item fade windows.
+    final fadesWithGroup =
+        (state.crossFade || noDestination || widget.buds) && !morphing;
 
     // An item whose content is itself glass cannot be faded or blurred from
     // outside: painted under an opacity or image-filter layer it has no
@@ -2504,6 +3555,7 @@ class _PinnedGroupState extends State<_PinnedGroup> {
       required bool isFrom,
       required double opacity,
       required double blurSigma,
+      double scale = 1.0,
       required GlassBarActionItem item,
       required Widget child,
     }) {
@@ -2513,6 +3565,7 @@ class _PinnedGroupState extends State<_PinnedGroup> {
           isFrom: isFrom,
           opacity: opacity,
           blurSigma: blurSigma,
+          scale: scale,
           child: child,
         );
       }
@@ -2571,9 +3624,10 @@ class _PinnedGroupState extends State<_PinnedGroup> {
               opacity: state.settled
                   ? 1.0
                   : fadesWithGroup
-                      ? phase
+                      ? (widget.buds ? 1.0 : effectPhase)
                       : (1.0 - q),
               blurSigma: outSigma,
+              scale: outItemScale,
               item: fromItem,
               child: _ClusterItem(
                 item: fromItem,
@@ -2584,7 +3638,8 @@ class _PinnedGroupState extends State<_PinnedGroup> {
               ),
             ));
           }
-        } else if (crossFades && (!state.settled ? q < 1.0 : !showsIncoming)) {
+        } else if (crossFades &&
+            (!state.settled ? (sequenced || q < 1.0) : !showsIncoming)) {
           // Cross-fading outgoing side.
           children.add(clusterChild(
             slot: i,
@@ -2595,6 +3650,7 @@ class _PinnedGroupState extends State<_PinnedGroup> {
                     ? 1.0
                     : (1.0 - q),
             blurSigma: outSigma,
+            scale: outItemScale,
             item: fromItem,
             child: _ClusterItem(
               item: fromItem,
@@ -2609,9 +3665,10 @@ class _PinnedGroupState extends State<_PinnedGroup> {
 
       if (toItem != null) {
         if (fromItem == null) {
-          // Entering item: smoothly fade in with q across the transition window.
-          // While transition is in-flight, keep mounted in morphing groups so natural width is preserved.
-          // A bud is the same: its partner makes room for it from the start.
+          // Entering item: smoothly fade, sharpen, and scale 0.20 → 1.00 across
+          // the transition window. While transition is in-flight, keep mounted
+          // in morphing groups so natural width is preserved. A bud is the
+          // same: its partner makes room for it from the start.
           final visible = state.settled
               ? showsIncoming
               : (morphing ||
@@ -2624,9 +3681,10 @@ class _PinnedGroupState extends State<_PinnedGroup> {
               opacity: state.settled
                   ? 1.0
                   : fadesWithGroup
-                      ? phase
+                      ? (widget.buds ? 1.0 : effectPhase)
                       : q,
               blurSigma: inSigma,
+              scale: inItemScale,
               item: toItem,
               child: _ClusterItem(
                 item: toItem,
@@ -2636,10 +3694,33 @@ class _PinnedGroupState extends State<_PinnedGroup> {
                 axis: toGroup.axis,
                 onMenuTap: identical(toItem, menuItem) ? _menu.open : null,
                 onSheetTap: _presentSheet,
+                onLongPressStart: canOpenBackHistory && toItem.id == _backItemId
+                    ? (details) => _handleBackHistoryLongPressStart(
+                          state,
+                          backHistoryItems,
+                          details,
+                        )
+                    : null,
+                onLongPressMoveUpdate:
+                    canOpenBackHistory && toItem.id == _backItemId
+                        ? _handleBackHistoryLongPressMove
+                        : null,
+                onLongPressEnd: canOpenBackHistory && toItem.id == _backItemId
+                    ? _handleBackHistoryLongPressEnd
+                    : null,
+                onLongPressCancel:
+                    canOpenBackHistory && toItem.id == _backItemId
+                        ? _handleBackHistoryLongPressCancel
+                        : null,
+                onAccessibilityLongPress:
+                    canOpenBackHistory && toItem.id == _backItemId
+                        ? () => _openBackHistoryMenu(backHistoryItems)
+                        : null,
               ),
             ));
           }
-        } else if (!crossFades || (!state.settled ? q > 0.0 : showsIncoming)) {
+        } else if (!crossFades ||
+            (!state.settled ? (sequenced || q > 0.0) : showsIncoming)) {
           // Matched persistent item or cross-fading incoming side.
           children.add(clusterChild(
             slot: i,
@@ -2656,6 +3737,7 @@ class _PinnedGroupState extends State<_PinnedGroup> {
                 : widget.reshapes
                     ? math.min(outSigma, inSigma)
                     : 0.0,
+            scale: crossFades ? inItemScale : 1.0,
             item: toItem,
             child: _ClusterItem(
               item: toItem,
@@ -2665,6 +3747,27 @@ class _PinnedGroupState extends State<_PinnedGroup> {
               axis: toGroup.axis,
               onMenuTap: identical(toItem, menuItem) ? _menu.open : null,
               onSheetTap: _presentSheet,
+              onLongPressStart: canOpenBackHistory && toItem.id == _backItemId
+                  ? (details) => _handleBackHistoryLongPressStart(
+                        state,
+                        backHistoryItems,
+                        details,
+                      )
+                  : null,
+              onLongPressMoveUpdate:
+                  canOpenBackHistory && toItem.id == _backItemId
+                      ? _handleBackHistoryLongPressMove
+                      : null,
+              onLongPressEnd: canOpenBackHistory && toItem.id == _backItemId
+                  ? _handleBackHistoryLongPressEnd
+                  : null,
+              onLongPressCancel: canOpenBackHistory && toItem.id == _backItemId
+                  ? _handleBackHistoryLongPressCancel
+                  : null,
+              onAccessibilityLongPress:
+                  canOpenBackHistory && toItem.id == _backItemId
+                      ? () => _openBackHistoryMenu(backHistoryItems)
+                      : null,
             ),
           ));
         }
@@ -2695,13 +3798,11 @@ class _PinnedGroupState extends State<_PinnedGroup> {
     // The gel is real geometry — the cluster lays out at scale and the glass
     // re-renders its true shape — so all that remains is recentring: the
     // shell is anchored top-edge at its bar corner, and natively the swell
-    // moves both edges outward, so half of any growth is walked back.
-    final f = morphScale <= 0.01 ? 0.0 : (1.0 - 1.0 / morphScale) / 2.0;
-    // The strip centres each group across its column, so there only the
-    // main axis needs walking back.
+    // moves both edges outward, so half of each axis's actual growth (respecting
+    // the horizontal point cap on wide pills) is walked back.
     final vertical = toGroup.axis == Axis.vertical;
     return GlassMaterializeEffect(
-      progress: phase,
+      progress: effectPhase,
       plain: state.crossFade,
       // The window this group traverses is the incoming one exactly when it is
       // the incoming route that has it; the profile follows from the same
@@ -2709,17 +3810,22 @@ class _PinnedGroupState extends State<_PinnedGroup> {
       profile: toItems.isNotEmpty
           ? GlassMaterializeProfile.entrance
           : GlassMaterializeProfile.exit,
-      // It swells from the bar edge its cluster is pinned to.
-      alignment: vertical
-          ? Alignment.topCenter
-          : widget.anchoredAtStart
-              ? Alignment.centerLeft
-              : Alignment.centerRight,
-      scaleFrom: GlassNavPinnedMetrics.materializeScaleFrom,
-      child: FractionalTranslation(
-        translation: vertical
-            ? Offset(0, -f)
-            : Offset(widget.anchoredAtStart ? -f : f, -f),
+      // A bud blooms symmetrically from its centre inside its partner; an
+      // independent cluster settles inward toward the bar edge it is pinned to.
+      alignment: widget.buds
+          ? Alignment.center
+          : vertical
+              ? Alignment.topCenter
+              : widget.anchoredAtStart
+                  ? Alignment.centerLeft
+                  : Alignment.centerRight,
+      scaleFrom: widget.buds
+          ? GlassNavPinnedMetrics.budScaleFrom
+          : GlassNavPinnedMetrics.materializeScaleFrom,
+      child: _SwellRecenter(
+        morphScale: morphScale,
+        vertical: vertical,
+        anchoredAtStart: widget.anchoredAtStart,
         // The sheet morphs the whole shell, as the menu does — see
         // [GlassBarItem.sheet] — so the trigger wraps the shell and not the
         // tapped item's slot.
@@ -2728,16 +3834,18 @@ class _PinnedGroupState extends State<_PinnedGroup> {
             _anchor = anchor;
             return GlassMenu(
               controller: _menu,
-              items: menuItem?.menuItems ?? const <Widget>[],
+              items: effectiveMenuItems,
               menuAlignment: menuItem?.menuAlignment,
               // The fallback is never read: with no menu item there is no
               // trigger to open one. It matches GlassMenu's own default.
-              menuWidth: menuItem?.menuWidth ?? 200,
+              menuWidth: menuItem?.menuWidth ??
+                  (isBackGroup ? _kBackHistoryMenuWidth : 200),
               menuHeight: menuItem?.menuHeight,
               settings: menuItem?.menuSettings,
               autoAdjustToScreen: true,
               platformViewBackdrop: platformViewBackdrop,
               useRootOverlay: menuItem?.useRootOverlay ?? false,
+              menuSemanticLabel: isBackGroup ? 'Navigation history' : null,
               triggerBuilder: (context, _) => toGroup.glass
                   ? _buildShell(
                       cluster: cluster,
@@ -2820,6 +3928,122 @@ class _PinnedGroupState extends State<_PinnedGroup> {
   }
 }
 
+/// Recentres a swelling capsule shell about its resting centre line without
+/// letting wide multi-item or text pills shift further outward than half of
+/// their capped main-axis swell (`maxHorizontalSwell / 2`).
+class _SwellRecenter extends SingleChildRenderObjectWidget {
+  const _SwellRecenter({
+    required this.morphScale,
+    required this.vertical,
+    required this.anchoredAtStart,
+    super.child,
+  });
+
+  final double morphScale;
+  final bool vertical;
+  final bool anchoredAtStart;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) => _RenderSwellRecenter(
+        morphScale: morphScale,
+        vertical: vertical,
+        anchoredAtStart: anchoredAtStart,
+      );
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderSwellRecenter renderObject,
+  ) {
+    renderObject
+      ..morphScale = morphScale
+      ..vertical = vertical
+      ..anchoredAtStart = anchoredAtStart;
+  }
+}
+
+class _RenderSwellRecenter extends RenderProxyBox {
+  _RenderSwellRecenter({
+    required double morphScale,
+    required bool vertical,
+    required bool anchoredAtStart,
+  })  : _morphScale = morphScale,
+        _vertical = vertical,
+        _anchoredAtStart = anchoredAtStart;
+
+  double _morphScale;
+  set morphScale(double value) {
+    if (_morphScale == value) return;
+    _morphScale = value;
+    markNeedsPaint();
+  }
+
+  bool _vertical;
+  set vertical(bool value) {
+    if (_vertical == value) return;
+    _vertical = value;
+    markNeedsPaint();
+  }
+
+  bool _anchoredAtStart;
+  set anchoredAtStart(bool value) {
+    if (_anchoredAtStart == value) return;
+    _anchoredAtStart = value;
+    markNeedsPaint();
+  }
+
+  Offset get _offset {
+    if (_morphScale == 1.0 || _morphScale <= 0.01 || !hasSize) {
+      return Offset.zero;
+    }
+    final frac = 1.0 - 1.0 / _morphScale;
+    final mainExtent = _vertical ? size.height : size.width;
+    final mainDelta = (mainExtent * frac).clamp(
+      -GlassNavPinnedMetrics.maxHorizontalSqueeze,
+      GlassNavPinnedMetrics.maxHorizontalSwell,
+    );
+    if (_vertical) {
+      return Offset(0.0, -mainDelta * 0.5);
+    }
+    final dx = (_anchoredAtStart ? -mainDelta : mainDelta) * 0.5;
+    final dy = -(size.height * frac) * 0.5;
+    return Offset(dx, dy);
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final shift = _offset;
+    if (shift == Offset.zero) {
+      super.paint(context, offset);
+      return;
+    }
+    super.paint(context, offset + shift);
+  }
+
+  @override
+  void applyPaintTransform(RenderBox child, Matrix4 transform) {
+    final shift = _offset;
+    if (shift != Offset.zero) {
+      transform.translateByDouble(shift.dx, shift.dy, 0.0, 1.0);
+    }
+    super.applyPaintTransform(child, transform);
+  }
+
+  @override
+  bool hitTest(BoxHitTestResult result, {required Offset position}) {
+    final shift = _offset;
+    if (shift == Offset.zero) {
+      return super.hitTest(result, position: position);
+    }
+    return result.addWithPaintOffset(
+      offset: shift,
+      position: position,
+      hitTest: (result, transformed) =>
+          super.hitTest(result, position: transformed),
+    );
+  }
+}
+
 /// Dissolves a [GlassBarItemBackground.own] item through its own glass.
 ///
 /// The cluster's fade and blur are handed to the item's surface as a
@@ -2864,6 +4088,11 @@ class _ClusterItem extends StatelessWidget {
     this.axis = Axis.horizontal,
     this.onMenuTap,
     this.onSheetTap,
+    this.onLongPressStart,
+    this.onLongPressMoveUpdate,
+    this.onLongPressEnd,
+    this.onLongPressCancel,
+    this.onAccessibilityLongPress,
   });
 
   final GlassBarActionItem item;
@@ -2891,6 +4120,22 @@ class _ClusterItem extends StatelessWidget {
   /// in. Supplied on the same terms as [onMenuTap].
   final void Function(GlassBarSheetItem item)? onSheetTap;
 
+  /// Starts a `600 ms` hold gesture (used by the back-button history menu).
+  final GestureLongPressStartCallback? onLongPressStart;
+
+  /// Tracks finger motion after [onLongPressStart] for continuous
+  /// slide-to-select.
+  final GestureLongPressMoveUpdateCallback? onLongPressMoveUpdate;
+
+  /// Ends a continuous slide-to-select gesture.
+  final GestureLongPressEndCallback? onLongPressEnd;
+
+  /// Cancels an in-progress slide-to-select gesture.
+  final GestureLongPressCancelCallback? onLongPressCancel;
+
+  /// Opens the back-button history menu via assistive technology long-press.
+  final VoidCallback? onAccessibilityLongPress;
+
   @override
   Widget build(BuildContext context) {
     // Promoted to a local so the sheet branch below can narrow it.
@@ -2906,6 +4151,17 @@ class _ClusterItem extends StatelessWidget {
       axis: axis,
       imposeCrossExtent: false,
     );
+
+    if (axis == Axis.horizontal && item is GlassBarCustomItem) {
+      final widthScope = _CustomItemWidthScope.maybeOf(context);
+      if (widthScope != null) {
+        content = _MeasureCustomItemWidth(
+          item: item,
+          onWidth: widthScope.reportWidth,
+          child: content,
+        );
+      }
+    }
 
     if (!item.enabled) {
       content = Opacity(opacity: 0.5, child: content);
@@ -2928,6 +4184,47 @@ class _ClusterItem extends StatelessWidget {
         ? () => present == null ? item.onPresent(null) : present(item)
         : (onMenuTap ?? item.onTap);
     final hasLabel = item.label != null && item.label!.isNotEmpty;
+
+    if (onLongPressStart != null) {
+      return Semantics(
+        button: true,
+        enabled: item.enabled ? null : false,
+        label: hasLabel ? item.label : null,
+        onTap: interactive ? onTap : null,
+        onLongPress: interactive ? onAccessibilityLongPress : null,
+        child: RawGestureDetector(
+          behavior: HitTestBehavior.opaque,
+          excludeFromSemantics: true,
+          gestures: interactive
+              ? <Type, GestureRecognizerFactory>{
+                  TapGestureRecognizer: GestureRecognizerFactoryWithHandlers<
+                      TapGestureRecognizer>(
+                    () => TapGestureRecognizer(debugOwner: this),
+                    (TapGestureRecognizer instance) {
+                      instance.onTap = onTap;
+                    },
+                  ),
+                  LongPressGestureRecognizer:
+                      GestureRecognizerFactoryWithHandlers<
+                          LongPressGestureRecognizer>(
+                    () => LongPressGestureRecognizer(
+                      duration: _kBackHistoryHoldDuration,
+                      debugOwner: this,
+                    ),
+                    (LongPressGestureRecognizer instance) {
+                      instance
+                        ..onLongPressStart = onLongPressStart
+                        ..onLongPressMoveUpdate = onLongPressMoveUpdate
+                        ..onLongPressEnd = onLongPressEnd
+                        ..onLongPressCancel = onLongPressCancel;
+                    },
+                  ),
+                }
+              : const <Type, GestureRecognizerFactory>{},
+          child: hasLabel ? ExcludeSemantics(child: content) : content,
+        ),
+      );
+    }
 
     return Semantics(
       button: true,

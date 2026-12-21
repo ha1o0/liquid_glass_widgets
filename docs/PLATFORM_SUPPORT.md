@@ -1,6 +1,6 @@
 # Platform Support
 
-> Last updated: 2026-11-30 · Tracks `v1.23+` (Flutter `>= 3.41.0`, Dart `>= 3.5.0`)
+> Last updated: 2026-12-14 · Tracks `v1.29+` (Flutter `>= 3.41.0`, Dart `>= 3.5.0`)
 
 This document describes the rendering behaviour, shader pipeline, known
 limitations, and developer guidance for every platform targeted by
@@ -170,12 +170,18 @@ or Skia → OpenGL ES (`--no-enable-impeller`)
 
 ### Impeller (Default)
 
-- All three quality tiers work. `LiquidGlassWidgets.initialize()` preloads all
-  six shaders asynchronously before `runApp()` to avoid first-frame stalls.
-- Under `GlassAdaptiveScope`, Android devices default to conservative warm-up
-  seeding (`standard` until Phase 2 finishes) unless `initialQuality` is set,
-  protecting GLES-only devices from cold-start jank while promoting capable
-  Vulkan devices to `premium`.
+- All three quality tiers work. Under the default `GlassWarmUpMode.auto`,
+  `LiquidGlassWidgets.initialize()` defers shader preloading on Android until a
+  glass widget first mounts — avoiding eager OpenGL ES program compilation on
+  Flutter `3.50+`'s shared IO context (`flutter/flutter#185723`, `#193048`,
+  issue `#616`) because `dart:ui` cannot distinguish Impeller Vulkan from GLES.
+  Pass `warmUpMode: GlassWarmUpMode.always` to opt into upfront preloading on
+  Android.
+- Under `GlassAdaptiveScope`, Android devices start at `maxQuality` (`premium`
+  by default) when `initialQuality` is `null`, and Phase 2 warm-up benchmarks
+  raster frame times to step down slower devices automatically (or restore the
+  in-session verdict on remount). Pass `initialQuality: GlassQuality.standard`
+  to start conservatively and skip Phase 2.
 
 ### Skia (Legacy)
 
@@ -271,21 +277,14 @@ final bool impellerAvailable = ui.ImageFilter.isShaderFilterSupported;
 - **Flutter `3.50+` Wasm builds (`flutter build web --wasm`):** All six
   fragment shaders enforce single-exit `void main()` (`v1.17.4`,
   `flutter/flutter#190809`) so `impellerc` compiles cleanly with zero warnings.
-- **Drop shadows:** `AdaptiveGlass` routes `kIsWeb` to the inverse-clipped
-  `DecoratedBox` `BoxShadow` fallback (the GPU cutout path is native-only).
-
-### Known Limitation: `LiquidOval` Circular Clipping (CanvasKit)
-
-**Status:** Active (tracked in [`ROADMAP.md`](./ROADMAP.md#platform-edge-cases)).
-
-`LiquidOval` uses `BorderRadius.circular(9999)` (`GlassDefaults.capsuleRadius`)
-to preserve iOS PlatformView `ClipRRect` forwarding (Flutter #177551). On
-CanvasKit Web, that oversized radius can break path clipping on `GlassGlow` and
-`DecoratedBox` shadows.
-
-**Workaround on Web:** Use `LiquidRoundedSuperellipse` / `LiquidRoundedRectangle`
-with an explicit finite `borderRadius` (e.g. half the widget's height) or
-`GlassQuality.minimal` where circular clip artifacts appear.
+- **Drop shadows & `LiquidOval` clipping:** `AdaptiveGlass` routes `kIsWeb` to
+  the inverse-clipped `DecoratedBox` `BoxShadow` fallback (the GPU cutout path
+  is native-only). On Web, `LiquidOval` renders with true `ClipOval` clipping
+  and `ShapeDecoration(shape: OvalBorder())` shadows across both
+  `GlassQuality.standard` (`LightweightLiquidGlass`) and `GlassQuality.minimal`
+  (avoiding CanvasKit's oversized `BorderRadius.circular(9999)` clip bug while
+  keeping the Flutter `#177551` `ClipRRect` forwarding path intact on native
+  platforms).
 
 ---
 
@@ -413,7 +412,7 @@ Configured via `LiquidGlassSettings(platformViewMode: PlatformViewGlassMode.pass
 | `GlassSurfaceStyle.solid` (zero shader) | ✅ All modes | ✅ All modes |
 | `GlassGlow` touch specular | ✅ Widget + shader (`uTouchPosition`) | ⚠️ Shader-based (`glowIntensity`) |
 | Drop shadow (light mode) | GPU cutout (native) / inverse-clipped `BoxShadow` (Windows) | Inverse-clipped `BoxShadow` |
-| `LiquidOval` clipping | ✅ `ClipRRect` PlatformView forwarding | ⚠️ CanvasKit Web `circular(9999)` clip bug |
+| `LiquidOval` clipping | ✅ `ClipRRect` PlatformView forwarding | ✅ `ClipOval` + `OvalBorder` shadow on Web (`v1.29.0+`) |
 
 ---
 
@@ -424,7 +423,7 @@ Configured via `LiquidGlassSettings(platformViewMode: PlatformViewGlassMode.pass
 | **iOS** | iOS 26 & iOS 27 Simulator + physical iPhones | ✅ Validated | N/A | Primary calibration baseline (`v1.21+`) |
 | **Android** | Impeller (Vulkan / GLES) & Skia fallback | ✅ Validated | ✅ Validated | Conservative `GlassAdaptiveScope` warm-up |
 | **macOS** | Apple Silicon (Impeller Metal) | ✅ Validated | — | Full keyboard, focus ring & VoiceOver support |
-| **Web** | Chrome (CanvasKit & Wasm) | N/A | ✅ Shader CI + `standard`/`minimal` | Single-exit Wasm shaders verified (`v1.17.4+`); `LiquidOval` clip caveat |
+| **Web** | Chrome (CanvasKit & Wasm) | N/A | ✅ Shader CI + `standard`/`minimal` | Single-exit Wasm shaders (`v1.17.4+`) & `ClipOval` circular clipping (`v1.29.0+`) verified in Chrome CanvasKit |
 | **Windows** | Skia/ANGLE & `impellerc` HLSL/FXC CI | ⚠️ Static-capped to `standard` in `GlassAdaptiveScope` | ✅ Shader CI + `standard`/`minimal` | Single-exit HLSL/FXC verified (`v1.17.4+`) |
 | **Linux** | Skia & `impellerc` SPIR-V CI | ⚠️ Static-capped to `standard` in `GlassAdaptiveScope` | ✅ Shader CI + `standard`/`minimal` | No Linux-specific rendering bugs tracked |
 

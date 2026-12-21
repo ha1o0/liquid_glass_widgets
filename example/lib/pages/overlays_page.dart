@@ -13,6 +13,9 @@ class OverlaysPage extends StatefulWidget {
 
 class _OverlaysPageState extends State<OverlaysPage> {
   String _lastMenuSelection = 'None';
+  bool _showPopoverTip = false;
+  bool _showInlineTip = true;
+  int _hitThroughTapCount = 0;
 
   // ── Sheet methods ──────────────────────────────────────────────────────
 
@@ -727,6 +730,201 @@ class _OverlaysPageState extends State<OverlaysPage> {
                           ),
                         ),
                       ),
+
+                      SizedBox(height: 24),
+
+                      // ── Directional Arrowed Popover (iOS 27) ──
+                      Text(
+                        'Arrowed Popover (iOS 27)',
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: CupertinoColors.label
+                              .resolveFrom(context)
+                              .withValues(alpha: 0.5),
+                        ),
+                      ),
+                      SizedBox(height: 12),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                        children: [
+                          GlassPopover(
+                            showArrow: true,
+                            popoverWidth: 240,
+                            triggerBuilder: (context, toggle) => GlassButton(
+                              icon: Icon(CupertinoIcons.arrow_up_down),
+                              onTap: toggle,
+                              label: 'Auto Arrow',
+                              useOwnLayer: true,
+                            ),
+                            contentBuilder: (context, close) => Padding(
+                              padding: const EdgeInsets.all(18),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Icon(
+                                        CupertinoIcons.sparkles,
+                                        color: CupertinoColors.systemBlue
+                                            .resolveFrom(context),
+                                        size: 20,
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Text(
+                                        'iOS 27 Arrowed Popover',
+                                        style: TextStyle(
+                                          fontSize: 15,
+                                          fontWeight: FontWeight.w600,
+                                          color: CupertinoColors.label
+                                              .resolveFrom(context),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 8),
+                                  Text(
+                                    'Continuous single-shape refractive glass '
+                                    'with automatic edge selection and flip.',
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      height: 1.35,
+                                      color: CupertinoColors.secondaryLabel
+                                          .resolveFrom(context),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          GlassPopover(
+                            showArrow: true,
+                            arrowEdge: GlassPopoverArrowEdge.trailing,
+                            popoverWidth: 210,
+                            triggerBuilder: (context, toggle) => GlassButton(
+                              icon: Icon(CupertinoIcons.arrow_left_right),
+                              onTap: toggle,
+                              label: 'Side Arrow',
+                              useOwnLayer: true,
+                            ),
+                            contentBuilder: (context, close) => Padding(
+                              padding: const EdgeInsets.all(18),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    'Directional Edge',
+                                    style: TextStyle(
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.w600,
+                                      color: CupertinoColors.label
+                                          .resolveFrom(context),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Text(
+                                    'Prefers the requested edge and flips '
+                                    'cleanly when near a screen boundary.',
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      height: 1.35,
+                                      color: CupertinoColors.secondaryLabel
+                                          .resolveFrom(context),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+
+                      SizedBox(height: 40),
+
+                      // ── GlassTip (TipKit .popoverTip + TipView) ──────
+                      const _SectionTitle(title: 'GlassTip (TipKit)'),
+                      const SizedBox(height: 4),
+                      const _QualityLabel(
+                        label: 'Popover tip (hit-through) & inline TipView',
+                      ),
+                      const SizedBox(height: 16),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                        children: [
+                          GlassTip(
+                            isVisible: _showPopoverTip,
+                            arrowEdge: GlassPopoverArrowEdge.bottom,
+                            icon: const Icon(CupertinoIcons.star_fill),
+                            title: 'Tap to Favorite',
+                            message: 'Keep your most used items pinned at '
+                                'the top for quick access.',
+                            actions: [
+                              GlassTipAction(
+                                label: 'Customize',
+                                onPressed: () => GlassToast.show(
+                                  context,
+                                  message: 'Customize tapped',
+                                ),
+                              ),
+                              GlassTipAction(
+                                label: 'Learn More',
+                                isPrimary: true,
+                                onPressed: () => GlassToast.show(
+                                  context,
+                                  message: 'Learn More tapped',
+                                ),
+                              ),
+                            ],
+                            onDismiss: () =>
+                                setState(() => _showPopoverTip = false),
+                            child: GlassButton(
+                              icon: const Icon(CupertinoIcons.star_fill),
+                              label: _showPopoverTip ? 'Hide Tip' : 'Show Tip',
+                              useOwnLayer: true,
+                              onTap: () => setState(
+                                () => _showPopoverTip = !_showPopoverTip,
+                              ),
+                            ),
+                          ),
+                          GlassButton(
+                            icon: const Icon(CupertinoIcons.hand_draw),
+                            label: 'Taps: $_hitThroughTapCount',
+                            useOwnLayer: true,
+                            onTap: () => setState(
+                              () => _hitThroughTapCount++,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 16),
+                      if (_showInlineTip)
+                        GlassTip.inline(
+                          icon: const Icon(CupertinoIcons.tag_fill),
+                          title: 'Organize with Tags',
+                          message: 'Group related items together using '
+                              'color tags in the toolbar.',
+                          actions: [
+                            GlassTipAction(
+                              label: 'Add Tag',
+                              onPressed: () => GlassToast.show(
+                                context,
+                                message: 'Tag added',
+                              ),
+                            ),
+                          ],
+                          onDismiss: () =>
+                              setState(() => _showInlineTip = false),
+                        )
+                      else
+                        Center(
+                          child: GlassButton(
+                            icon: const Icon(CupertinoIcons.refresh),
+                            label: 'Reset Inline Tip',
+                            useOwnLayer: true,
+                            onTap: () => setState(() => _showInlineTip = true),
+                          ),
+                        ),
 
                       SizedBox(height: 40),
 

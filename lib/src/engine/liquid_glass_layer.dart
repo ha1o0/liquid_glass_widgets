@@ -272,7 +272,7 @@ class _LiquidGlassLayerState extends State<LiquidGlassLayer> {
           appliedMaterializeScope: appliedScope,
           child: InheritedGeometryRenderLink(
             link: _link,
-            child: ShaderBuilder(
+            child: NullableShaderBuilder(
               assetKey: ShaderKeys.liquidGlassRender,
               (context, shader, child) => _TouchSpecularBridge(
                 renderShader: shader,
@@ -325,7 +325,7 @@ class _TouchSpecularBridge extends StatefulWidget {
     this.pushBackActive = false,
   });
 
-  final FragmentShader renderShader;
+  final FragmentShader? renderShader;
   final BackdropKey? backdropKey;
   final LiquidGlassSettings settings;
   final List<BoxShadow> shadows;
@@ -397,6 +397,14 @@ class _TouchSpecularBridgeState extends State<_TouchSpecularBridge> {
     super.dispose();
   }
 
+  static double _resolveDisplayRefreshRate(BuildContext context) {
+    final hz = View.maybeOf(context)?.display.refreshRate;
+    if (hz != null && hz.isFinite && hz > 0.0) {
+      return hz;
+    }
+    return 60.0;
+  }
+
   @override
   Widget build(BuildContext context) {
     return _RawShapes(
@@ -406,6 +414,7 @@ class _TouchSpecularBridgeState extends State<_TouchSpecularBridge> {
       settings: widget.settings,
       shadows: widget.shadows,
       link: widget.link,
+      displayRefreshRate: _resolveDisplayRefreshRate(context),
       clipExpansion: widget.clipExpansion,
       captureImage: widget.captureImage,
       captureOriginInScreenSpace: widget.captureOriginInScreenSpace,
@@ -424,6 +433,7 @@ class _RawShapes extends SingleChildRenderObjectWidget {
     required this.shadows,
     required Widget super.child,
     required this.link,
+    this.displayRefreshRate = 60.0,
     super.key,
     this.clipExpansion = EdgeInsets.zero,
     this.captureImage,
@@ -432,11 +442,12 @@ class _RawShapes extends SingleChildRenderObjectWidget {
     this.pushBackActive = false,
   });
 
-  final FragmentShader renderShader;
+  final FragmentShader? renderShader;
   final BackdropKey? backdropKey;
   final LiquidGlassSettings settings;
   final List<BoxShadow> shadows;
   final GeometryRenderLink link;
+  final double displayRefreshRate;
   final EdgeInsets clipExpansion;
   final ui.Image? captureImage;
   final Offset captureOriginInScreenSpace;
@@ -454,6 +465,7 @@ class _RawShapes extends SingleChildRenderObjectWidget {
   RenderObject createRenderObject(BuildContext context) {
     return RenderLiquidGlassLayer(
       devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
+      displayRefreshRate: displayRefreshRate,
       renderShader: renderShader,
       backdropKey: backdropKey,
       settings: GlassFrostBudget.apply(context, settings),
@@ -475,8 +487,10 @@ class _RawShapes extends SingleChildRenderObjectWidget {
     RenderLiquidGlassLayer renderObject,
   ) {
     renderObject
+      ..renderShader = renderShader
       ..link = link
       ..devicePixelRatio = MediaQuery.devicePixelRatioOf(context)
+      ..displayRefreshRate = displayRefreshRate
       ..settings = GlassFrostBudget.apply(context, settings)
       ..shadows = shadows
       ..backdropKey = backdropKey
@@ -495,6 +509,7 @@ class RenderLiquidGlassLayer extends LiquidGlassRenderObject
   RenderLiquidGlassLayer({
     required super.renderShader,
     required super.devicePixelRatio,
+    super.displayRefreshRate,
     required super.settings,
     required this.shadows,
     required super.link,
@@ -714,8 +729,11 @@ class RenderLiquidGlassLayer extends LiquidGlassRenderObject
     final clipInfo = _resolveHoistViewportClip(slot, rectInHost);
     if (!clipInfo.visible) return null;
 
-    final passRect = enclosingBackdropPassRect();
-    if (passRect != null) return null;
+    final resolvedPass = resolveEnclosingPassForComposite();
+    if (resolvedPass.passRect != null || resolvedPass.inOpacityPass) {
+      return null;
+    }
+    final passRect = resolvedPass.passRect;
 
     final Matrix4 screenTransform;
     try {
@@ -835,6 +853,7 @@ class RenderLiquidGlassLayer extends LiquidGlassRenderObject
     _group = null;
     _uniformsTransform = null;
     _uniformsPassRect = null;
+    _paintedInOpacityPass = false;
     super.detach();
   }
 
@@ -843,10 +862,12 @@ class RenderLiquidGlassLayer extends LiquidGlassRenderObject
   // a resting surface doesn't pay a saveLayer and a blur for them on every
   // frame the backdrop moves. See _paintShadows.
   ui.Image? _lastShadowGeometry;
+  Rect? _lastShadowBounds;
   ui.Image? _bakedShadow;
   Rect _bakedShadowRect = Rect.zero;
   ui.Image? _bakedShadowGeometry;
   List<BoxShadow>? _bakedShadowList;
+  BoxShadow? _bakedShadowUnitSingle;
   Rect _bakedShadowBounds = Rect.zero;
   double _bakedShadowDpr = 0;
   double _bakedShadowOpacityScale = 1.0;
@@ -865,8 +886,74 @@ class RenderLiquidGlassLayer extends LiquidGlassRenderObject
   final _frostRowsOffsetHandle = LayerHandle<OffsetLayer>();
   final _frostRowsLayerHandle = LayerHandle<ClipPathLayer>();
   final _hoistedPass1Handle = LayerHandle<_HoistMemberLayer>();
+  final _loadingClipHandle = LayerHandle<ClipPathLayer>();
+  final _loadingBlurHandle = LayerHandle<BackdropFilterLayer>();
   bool _lastFrostUsedRows = false;
   bool _wasCulledOffscreen = false;
+  bool _paintedInOpacityPass = false;
+
+  /// Whether the most recent paint used the direct-canvas translucent opacity
+  /// fallback instead of `BackdropFilterLayer` (#607), for tests.
+  @visibleForTesting
+  bool get debugPaintedInOpacityPass => _paintedInOpacityPass;
+
+  static final ImageFilter _identityPassFilter =
+      ImageFilter.matrix(Matrix4.identity().storage);
+  static final ImageFilter _zeroBlurFilter =
+      ImageFilter.blur(sigmaX: 0, sigmaY: 0);
+
+  void _releaseBackdropLayers() {
+    // Eagerly clear filter references on the backdrop layers before nulling
+    // the handles. During isolate shutdown on Mali GPUs, GC finalization of
+    // BackdropFilterLayer retains DlRuntimeEffectColorSource → TextureVK →
+    // Vulkan mutex chains that outlive the GPU context (Crash 2). Clearing
+    // the filter property breaks this retention chain immediately.
+    _shaderHandle.layer?.filter = _zeroBlurFilter;
+    _blurLayerHandle.layer?.filter = _zeroBlurFilter;
+    _frostLayerHandle.layer?.filter = _zeroBlurFilter;
+    _weightLayerHandle.layer?.filter = _zeroBlurFilter;
+    _shaderHandle.layer = null;
+    _blurLayerHandle.layer = null;
+    _frostLayerHandle.layer = null;
+    _weightLayerHandle.layer = null;
+    _clipRectLayerHandle.layer = null;
+    _clipPathLayerHandle.layer = null;
+    _frostClipLayerHandle.layer = null;
+    _frostRowsOffsetHandle.layer = null;
+    _frostRowsLayerHandle.layer = null;
+    _lastFrostUsedRows = false;
+  }
+
+  void _neutralizeBackdropLayersForOpacityTransition() {
+    if (_shaderHandle.layer case final shaderLayer?) {
+      shaderLayer.filter = _identityPassFilter;
+      _Recomposite.mark(_clipRectLayerHandle.layer);
+    }
+    if (_blurLayerHandle.layer case final blurLayer?) {
+      blurLayer.filter = _identityPassFilter;
+      _Recomposite.mark(_clipPathLayerHandle.layer);
+    }
+    if (_frostLayerHandle.layer case final frostLayer?) {
+      frostLayer.filter = _identityPassFilter;
+      _Recomposite.mark(_frostClipLayerHandle.layer);
+    }
+    if (_weightLayerHandle.layer case final weightLayer?) {
+      weightLayer.filter = _identityPassFilter;
+    }
+  }
+
+  void _schedulePassRepaint() {
+    final binding = SchedulerBinding.instance;
+    if (binding.schedulerPhase
+        case SchedulerPhase.idle || SchedulerPhase.postFrameCallbacks) {
+      markNeedsPaint();
+    } else {
+      binding.addPostFrameCallback((_) {
+        if (attached) markNeedsPaint();
+      });
+    }
+  }
+
   Matrix4? _hoistedSyncedTransform;
   Rect? _hoistedSyncedPassRect;
 
@@ -1056,22 +1143,191 @@ class RenderLiquidGlassLayer extends LiquidGlassRenderObject
   Rect? get debugUniformsPassRect => _uniformsPassRect;
 
   @override
+  void releaseLoadingFallbackLayers() {
+    _loadingBlurHandle.layer?.filter = _zeroBlurFilter;
+    _loadingBlurHandle.layer = null;
+    _loadingClipHandle.layer = null;
+  }
+
+  @override
+  void paintLoadingFallback(
+    PaintingContext context,
+    Offset offset,
+    List<(RenderLiquidGlassGeometry, List<ShapeGeometry>, Path, Matrix4)>
+        shapes,
+    Rect boundingBox,
+  ) {
+    if (!attached) return;
+    _clearHoisted();
+    _releaseBackdropLayers();
+    _paintedInOpacityPass = false;
+
+    final unionPath = Path();
+    var hasNonFlatShape = false;
+    for (final (_, shapeList, path, transform) in shapes) {
+      unionPath.addPath(path, Offset.zero, matrix4: transform.storage);
+      for (final s in shapeList) {
+        if (s.shape.effectiveRadius > 0.0) {
+          hasNonFlatShape = true;
+        }
+      }
+    }
+
+    final vis = settings.visibility.clamp(0.0, 1.0);
+    if (shadows.isNotEmpty && vis > 0.01) {
+      Rect? area;
+      for (final s in shadows) {
+        if (s.color.a <= 0) continue;
+        final c = _shadowClip(boundingBox, s);
+        area = area == null ? c : area.expandToInclude(c);
+      }
+      if (area != null) {
+        area = area.expandToInclude(boundingBox.inflate(1.0));
+        final outside = Path()
+          ..fillType = PathFillType.evenOdd
+          ..addRect(area)
+          ..addPath(unionPath, Offset.zero);
+        final canvas = context.canvas;
+        canvas.save();
+        if (offset != Offset.zero) {
+          canvas.translate(offset.dx, offset.dy);
+        }
+        canvas.clipPath(outside);
+        for (final shadow in shadows) {
+          if (shadow.color.a <= 0) continue;
+          final color = vis >= 0.999
+              ? shadow.color
+              : shadow.color.withValues(
+                  alpha: (shadow.color.a * vis).clamp(0.0, 1.0),
+                );
+          final paint = Paint()..color = color;
+          if (shadow.blurSigma > 0) {
+            paint.maskFilter = MaskFilter.blur(
+              BlurStyle.normal,
+              shadow.blurSigma,
+            );
+          }
+          canvas.save();
+          canvas.translate(shadow.offset.dx, shadow.offset.dy);
+          canvas.drawPath(unionPath, paint);
+          canvas.restore();
+        }
+        canvas.restore();
+      }
+    }
+
+    void paintBodyAndContents(PaintingContext ctx, Offset off) {
+      if (vis > 0.0) {
+        final canvas = ctx.canvas;
+        canvas.save();
+        if (off != Offset.zero) {
+          canvas.translate(off.dx, off.dy);
+        }
+        canvas.clipPath(unionPath);
+
+        final baseColor = settings.effectiveGlassColor;
+        if (settings.bodyMode == GlassBodyMode.clear) {
+          if (baseColor.a > 0) {
+            canvas.drawPath(unionPath, Paint()..color = baseColor);
+          }
+        } else {
+          final frostFloor = settings.effectiveFrost > 0
+              ? (0.14 * settings.frostOpacity * vis)
+              : 0.0;
+          final fillAlpha = math
+              .max(baseColor.a, math.max(0.10 * vis, frostFloor))
+              .clamp(0.0, 0.85);
+          if (fillAlpha > 0) {
+            canvas.drawPath(
+              unionPath,
+              Paint()..color = baseColor.withValues(alpha: fillAlpha),
+            );
+          }
+        }
+
+        final whiten = (settings.whitenStrength * vis).clamp(0.0, 1.0);
+        if (whiten > 0.005) {
+          canvas.drawPath(
+            unionPath,
+            Paint()
+              ..color = Color.fromRGBO(
+                255,
+                255,
+                255,
+                (whiten * 0.45).clamp(0.0, 0.65),
+              ),
+          );
+        }
+
+        if (hasNonFlatShape && vis > 0.01) {
+          final luma = baseColor.r * 0.2126 +
+              baseColor.g * 0.7152 +
+              baseColor.b * 0.0722;
+          final rimAlpha = ((luma >= 0.5 ? 0.32 : 0.18) * vis).clamp(0.0, 0.45);
+          canvas.drawPath(
+            unionPath,
+            Paint()
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = 1.0
+              ..color = Color.fromRGBO(255, 255, 255, rimAlpha),
+          );
+        }
+
+        canvas.restore();
+      }
+
+      for (final (geometryRo, _, _, _) in shapes) {
+        if (!geometryRo.attached) continue;
+        geometryRo.paintShapeContents(this, ctx, off, insideGlass: true);
+      }
+      for (final (geometryRo, _, _, _) in shapes) {
+        if (!geometryRo.attached) continue;
+        geometryRo.paintShapeContents(this, ctx, off, insideGlass: false);
+      }
+    }
+
+    final double frostProxy =
+        settings.effectiveFrost * settings.frostOpacity.clamp(0.0, 1.0);
+    final double blurSigma = math.max(settings.effectiveBlur, frostProxy);
+    final bool inOpacityPass = hasEnclosingTranslucentOpacity(this);
+    if (!inOpacityPass && blurSigma > 0.05) {
+      if (_cachedBlur == null || _cachedBlurSigma != blurSigma) {
+        _cachedBlur = ImageFilter.blur(
+          tileMode: TileMode.mirror,
+          sigmaX: blurSigma,
+          sigmaY: blurSigma,
+        );
+        _cachedBlurSigma = blurSigma;
+      }
+      final blurLayer = (_loadingBlurHandle.layer ??= BackdropFilterLayer())
+        ..backdropKey = null
+        ..filter = _cachedBlur!;
+      _loadingClipHandle.layer = context.pushClipPath(
+        needsCompositing,
+        offset,
+        boundingBox,
+        unionPath,
+        (ctx, off) {
+          ctx.pushLayer(blurLayer, paintBodyAndContents, off);
+        },
+        oldLayer: _loadingClipHandle.layer,
+      );
+    } else {
+      releaseLoadingFallbackLayers();
+      paintBodyAndContents(context, offset);
+    }
+  }
+
+  @override
   void onCulledOffscreen() {
     _wasCulledOffscreen = true;
+    _paintedInOpacityPass = false;
     _clearHoisted();
     _group?.leave(this);
     _group = null;
     _sharesBackdrop = false;
-    _shaderHandle.layer = null;
-    _blurLayerHandle.layer = null;
-    _frostLayerHandle.layer = null;
-    _weightLayerHandle.layer = null;
-    _clipRectLayerHandle.layer = null;
-    _clipPathLayerHandle.layer = null;
-    _frostClipLayerHandle.layer = null;
-    _frostRowsOffsetHandle.layer = null;
-    _frostRowsLayerHandle.layer = null;
-    _lastFrostUsedRows = false;
+    _releaseBackdropLayers();
+    releaseLoadingFallbackLayers();
     _uniformsTransform = null;
     _uniformsPassRect = null;
     _cachedShadowOutsideClip = null;
@@ -1102,31 +1358,47 @@ class RenderLiquidGlassLayer extends LiquidGlassRenderObject
       // pre-warm band (via scroll OR viewport expansion such as keyboard
       // dismissal where this layer's own screen transform did not change).
       _wasCulledOffscreen = false;
-      final binding = SchedulerBinding.instance;
-      if (binding.schedulerPhase
-          case SchedulerPhase.idle || SchedulerPhase.postFrameCallbacks) {
-        markNeedsPaint();
-      } else {
-        binding.addPostFrameCallback((_) {
-          if (attached) markNeedsPaint();
-        });
+      _schedulePassRepaint();
+      return true;
+    }
+    if (debugPaintLiquidGlassGeometry ||
+        renderShader == null ||
+        geometryImage == null ||
+        captureImage != null) {
+      return false;
+    }
+    // Single upward walk resolves both enclosing bounded backdrop pass and
+    // translucent opacity status — zero extra tree walks vs the baseline path.
+    final resolvedPass = resolveEnclosingPassForComposite();
+    final inOpacityPass = resolvedPass.inOpacityPass;
+    if (_paintedInOpacityPass) {
+      if (inOpacityPass) {
+        // Direct-canvas Paint.shader uses Picture-local coordinates, so
+        // opacity ticks and translations require zero repaints.
+        return true;
       }
+      // Exited translucent opacity pass (e.g. static Opacity 0.5 → 1.0):
+      // repaint once to restore live BackdropFilterLayer glass.
+      _schedulePassRepaint();
+      return true;
+    } else if (inOpacityPass) {
+      // Entered a translucent opacity pass without a pre-paint rebuild
+      // (e.g. static Opacity 1.0 → 0.5). Neutralize stale BackdropFilter
+      // layers on this frame so zero offset glass flashes, then repaint.
+      _neutralizeBackdropLayersForOpacityTransition();
+      _schedulePassRepaint();
       return true;
     }
     final shaderLayer = _shaderHandle.layer;
     final clipLayer = _clipRectLayerHandle.layer;
-    if (debugPaintLiquidGlassGeometry ||
-        shaderLayer == null ||
-        clipLayer == null ||
-        geometryImage == null ||
-        captureImage != null) {
+    if (shaderLayer == null || clipLayer == null) {
       return false;
     }
     final passSpace = findEnclosingPassSpace(this);
     final transform = passSpace != null
         ? getTransformTo(passSpace)
         : (layer?.currentTransform ?? getTransformTo(null));
-    final passRect = enclosingBackdropPassRect();
+    final passRect = resolvedPass.passRect;
     // Painted this frame where it is now and in the same backdrop pass:
     // the layers are already current.
     if (transform == _uniformsTransform && passRect == _uniformsPassRect) {
@@ -1137,15 +1409,7 @@ class RenderLiquidGlassLayer extends LiquidGlassRenderObject
     final passChanged = passRect != _uniformsPassRect;
     bool needsFullPaint() {
       if (passChanged) {
-        final binding = SchedulerBinding.instance;
-        if (binding.schedulerPhase
-            case SchedulerPhase.idle || SchedulerPhase.postFrameCallbacks) {
-          markNeedsPaint();
-        } else {
-          binding.addPostFrameCallback((_) {
-            if (attached) markNeedsPaint();
-          });
-        }
+        _schedulePassRepaint();
       }
       return false;
     }
@@ -1244,7 +1508,10 @@ class RenderLiquidGlassLayer extends LiquidGlassRenderObject
     _paintOffset = offset;
     _uniformsTransform = lastPaintScreenTransform ?? computePassTransform();
     _uniformsPassRect = lastPaintPassRect;
-    final shared = _resolveSharing(inNestedPass: _uniformsPassRect != null);
+    final inOpacityPass = lastPaintInOpacityPass && captureImage == null;
+    final shared = _resolveSharing(
+      inNestedPass: _uniformsPassRect != null || inOpacityPass,
+    );
 
     // ── Pass 0: SDF Shadows ──────────────────────────────────────────────────
     if (shadows.isNotEmpty && geometryImage != null) {
@@ -1255,6 +1522,7 @@ class RenderLiquidGlassLayer extends LiquidGlassRenderObject
           _bakedShadow = null;
           _bakedShadowGeometry = null;
           _lastShadowGeometry = null;
+          _lastShadowBounds = null;
         }
         _paintAnalyticalShadows(
           context.canvas,
@@ -1275,6 +1543,22 @@ class RenderLiquidGlassLayer extends LiquidGlassRenderObject
     } else {
       _lastShadowWasAnalytical = false;
     }
+
+    // ── Translucent OpacityLayer direct-canvas path (#607) ───────────────────
+    // Under an ancestor Opacity / FadeTransition (0 < alpha < 255), Impeller
+    // opens an unbounded tight-coverage SaveLayer whose origin shifts with
+    // shadows / clipExpansion / padding and whose buffer contains no live
+    // screen backdrop. Bypass BackdropFilterLayer entirely and paint the
+    // render shader directly onto context.canvas in Picture-local coordinates.
+    if (inOpacityPass) {
+      _clearHoisted();
+      _releaseBackdropLayers();
+      backdropPassClipRectLocal = null;
+      _paintedInOpacityPass = true;
+      paintLiquidGlassInOpacityPass(context, offset, shapes);
+      return;
+    }
+    _paintedInOpacityPass = false;
 
     // ── Pass 1a: Blur ────────────────────────────────────────────────────────
     // Use Flutter's native ImageFilter.blur for smooth, multi-pass Gaussian
@@ -1738,6 +2022,8 @@ class RenderLiquidGlassLayer extends LiquidGlassRenderObject
           }
         }
         radius = (shapeGeo.rawCornerRadius * totalScale).clamp(0.0, maxR);
+      case LiquidArrowedRoundedSuperellipse():
+        return null;
     }
     return RRect.fromRectAndRadius(rect, Radius.circular(radius));
   }
@@ -1819,12 +2105,30 @@ class RenderLiquidGlassLayer extends LiquidGlassRenderObject
   ) =>
       _paintAnalyticalShadows(canvas, offset, rrect, shapePath);
 
+  /// Returns the sole non-transparent [BoxShadow] in [shadows], or `null` if
+  /// zero or multiple shadows have non-zero alpha.
+  BoxShadow? _singleVisibleShadow() {
+    BoxShadow? single;
+    for (final s in shadows) {
+      if (s.color.a <= 0) continue;
+      if (single != null) return null;
+      single = s;
+    }
+    return single;
+  }
+
   /// Draws [shadows] under the glass.
   ///
   /// While the geometry changes from frame to frame (a jelly squash, a morph)
   /// they are drawn live. Once the same geometry image is painted a second
   /// time they are drawn once into an image and that image is drawn from
   /// then on: same pixels, but no saveLayer and no blur per frame.
+  ///
+  /// For a single visible shadow (all standard iOS 26/27 surface and popover
+  /// presets), the shadow texture is baked once at unit alpha (`1.0`) and
+  /// modulated via [Paint.color] alpha on draw — eliminating per-frame
+  /// `toImageSync` texture re-bakes whenever `GlassMaterializeScope` or
+  /// `shadowOpacityScale` animates shadow opacity.
   void _paintShadows(
     Canvas canvas,
     Offset offset,
@@ -1832,40 +2136,98 @@ class RenderLiquidGlassLayer extends LiquidGlassRenderObject
     Rect bounds,
   ) {
     final shadowScale = resolvedFaceOptics.shadowOpacityScale;
-    final stable = identical(geometry, _lastShadowGeometry);
+    // A followed matte keeps [geometry] across frames while [bounds] scales
+    // with the press spring: only bake once both image and bounds hold still,
+    // otherwise every followed frame would re-bake a blurred shadow texture.
+    final stable =
+        identical(geometry, _lastShadowGeometry) && bounds == _lastShadowBounds;
     _lastShadowGeometry = geometry;
+    _lastShadowBounds = bounds;
     if (stable) {
-      if (!identical(_bakedShadowGeometry, geometry) ||
-          !listEquals(_bakedShadowList, shadows) ||
-          _bakedShadowBounds != bounds ||
-          _bakedShadowDpr != devicePixelRatio ||
-          _bakedShadowOpacityScale != shadowScale) {
-        _bakeShadows(geometry, bounds, shadowScale);
-      }
-      if (_bakedShadow case final baked?) {
-        canvas.drawImageRect(
-          baked,
-          Rect.fromLTWH(0, 0, baked.width.toDouble(), baked.height.toDouble()),
-          _bakedShadowRect.shift(offset),
-          _bakedShadowDrawPaint,
+      final single = _singleVisibleShadow();
+      if (single != null) {
+        final effectiveAlpha = (single.color.a * shadowScale).clamp(0.0, 1.0);
+        if (effectiveAlpha <= 0) return;
+        final unitShadow = BoxShadow(
+          color: single.color.withValues(alpha: 1.0),
+          offset: single.offset,
+          blurRadius: single.blurRadius,
+          spreadRadius: single.spreadRadius,
+          blurStyle: single.blurStyle,
         );
-        return;
+        if (!identical(_bakedShadowGeometry, geometry) ||
+            _bakedShadowUnitSingle != unitShadow ||
+            _bakedShadowBounds != bounds ||
+            _bakedShadowDpr != devicePixelRatio) {
+          _bakeShadows(
+            geometry,
+            bounds,
+            1.0,
+            overrideShadows: <BoxShadow>[unitShadow],
+            unitSingleKey: unitShadow,
+          );
+        }
+        if (_bakedShadow case final baked?) {
+          _bakedShadowModulatedPaint.color =
+              Color.fromRGBO(255, 255, 255, effectiveAlpha);
+          canvas.drawImageRect(
+            baked,
+            Rect.fromLTWH(
+                0, 0, baked.width.toDouble(), baked.height.toDouble()),
+            _bakedShadowRect.shift(offset),
+            _bakedShadowModulatedPaint,
+          );
+          return;
+        }
+      } else {
+        if (!identical(_bakedShadowGeometry, geometry) ||
+            _bakedShadowUnitSingle != null ||
+            !listEquals(_bakedShadowList, shadows) ||
+            _bakedShadowBounds != bounds ||
+            _bakedShadowDpr != devicePixelRatio ||
+            _bakedShadowOpacityScale != shadowScale) {
+          _bakeShadows(geometry, bounds, shadowScale);
+        }
+        if (_bakedShadow case final baked?) {
+          canvas.drawImageRect(
+            baked,
+            Rect.fromLTWH(
+                0, 0, baked.width.toDouble(), baked.height.toDouble()),
+            _bakedShadowRect.shift(offset),
+            _bakedShadowDrawPaint,
+          );
+          return;
+        }
       }
+    } else if (_bakedShadow != null) {
+      // Geometry or bounds moved (e.g. a followed press scale): drop any stale
+      // baked shadow texture and draw live until both hold still again.
+      _bakedShadow!.dispose();
+      _bakedShadow = null;
+      _bakedShadowGeometry = null;
     }
     _drawShadows(canvas, bounds.shift(offset), geometry, shadowScale);
   }
 
-  void _bakeShadows(ui.Image geometry, Rect bounds, double shadowScale) {
+  void _bakeShadows(
+    ui.Image geometry,
+    Rect bounds,
+    double shadowScale, {
+    List<BoxShadow>? overrideShadows,
+    BoxShadow? unitSingleKey,
+  }) {
     _bakedShadow?.dispose();
     _bakedShadow = null;
     _bakedShadowGeometry = geometry;
-    _bakedShadowList = List.of(shadows);
+    _bakedShadowUnitSingle = unitSingleKey;
+    _bakedShadowList = unitSingleKey == null ? List.of(shadows) : null;
     _bakedShadowBounds = bounds;
     _bakedShadowDpr = devicePixelRatio;
     _bakedShadowOpacityScale = shadowScale;
 
+    final activeShadows = overrideShadows ?? shadows;
     Rect? area;
-    for (final shadow in shadows) {
+    for (final shadow in activeShadows) {
       if (shadow.color.a == 0) continue;
       final clip = _shadowClip(bounds, shadow);
       area = area == null ? clip : area.expandToInclude(clip);
@@ -1882,7 +2244,13 @@ class RenderLiquidGlassLayer extends LiquidGlassRenderObject
     final canvas = Canvas(recorder)
       ..scale(dpr)
       ..translate(-rect.left, -rect.top);
-    _drawShadows(canvas, bounds, geometry, shadowScale);
+    _drawShadows(
+      canvas,
+      bounds,
+      geometry,
+      shadowScale,
+      overrideShadows: activeShadows,
+    );
     final picture = recorder.endRecording();
     _bakedShadow = picture.toImageSync(width, height);
     picture.dispose();
@@ -1906,6 +2274,8 @@ class RenderLiquidGlassLayer extends LiquidGlassRenderObject
 
   static final Paint _bakedShadowDrawPaint = Paint()
     ..filterQuality = FilterQuality.low;
+  static final Paint _bakedShadowModulatedPaint = Paint()
+    ..filterQuality = FilterQuality.low;
   static final Paint _shadowLayerPaint = Paint();
   static final Paint _shadowCutoutPaint = Paint()..blendMode = BlendMode.dstOut;
 
@@ -1920,10 +2290,12 @@ class RenderLiquidGlassLayer extends LiquidGlassRenderObject
     Canvas canvas,
     Rect bounds,
     ui.Image geometry,
-    double shadowScale,
-  ) {
+    double shadowScale, {
+    List<BoxShadow>? overrideShadows,
+  }) {
+    final activeShadows = overrideShadows ?? shadows;
     Rect? area;
-    for (final shadow in shadows) {
+    for (final shadow in activeShadows) {
       if (shadow.color.a == 0) continue;
       final clip = _shadowClip(bounds, shadow);
       area = area == null ? clip : area.expandToInclude(clip);
@@ -1940,7 +2312,7 @@ class RenderLiquidGlassLayer extends LiquidGlassRenderObject
     // Single saveLayer + single dstOut cutout for all shadows in this layer
     // (cuts live animating shadow passes from N saveLayers to 1).
     canvas.saveLayer(area, _shadowLayerPaint);
-    for (final shadow in shadows) {
+    for (final shadow in activeShadows) {
       if (shadow.color.a == 0) continue;
       final Color effectiveColor = shadowScale >= 0.999
           ? shadow.color
@@ -1983,26 +2355,11 @@ class RenderLiquidGlassLayer extends LiquidGlassRenderObject
     _bakedShadow = null;
     _bakedShadowGeometry = null;
     _lastShadowGeometry = null;
-    // Eagerly clear filter references on the backdrop layers before nulling
-    // the handles. During isolate shutdown on Mali GPUs, GC finalization of
-    // BackdropFilterLayer retains DlRuntimeEffectColorSource → TextureVK →
-    // Vulkan mutex chains that outlive the GPU context (Crash 2). Clearing
-    // the filter property breaks this retention chain immediately.
-    _shaderHandle.layer?.filter = ImageFilter.blur(sigmaX: 0, sigmaY: 0);
-    _blurLayerHandle.layer?.filter = ImageFilter.blur(sigmaX: 0, sigmaY: 0);
-    _frostLayerHandle.layer?.filter = ImageFilter.blur(sigmaX: 0, sigmaY: 0);
-    _weightLayerHandle.layer?.filter = ImageFilter.blur(sigmaX: 0, sigmaY: 0);
-    _shaderHandle.layer = null;
-    _blurLayerHandle.layer = null;
-    _frostLayerHandle.layer = null;
-    _weightLayerHandle.layer = null;
-    _clipRectLayerHandle.layer = null;
-    _clipPathLayerHandle.layer = null;
-    _frostClipLayerHandle.layer = null;
-    _frostRowsOffsetHandle.layer = null;
-    _frostRowsLayerHandle.layer = null;
-    _lastFrostUsedRows = false;
+    _lastShadowBounds = null;
+    _releaseBackdropLayers();
+    releaseLoadingFallbackLayers();
     _wasCulledOffscreen = false;
+    _paintedInOpacityPass = false;
     _uniformsTransform = null;
     _uniformsPassRect = null;
     _cachedShapePath = null;

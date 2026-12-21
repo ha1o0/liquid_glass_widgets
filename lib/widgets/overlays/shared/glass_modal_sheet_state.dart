@@ -182,6 +182,12 @@ class _GlassModalSheetState extends State<GlassModalSheet>
       _contentMetrics = null;
     }
 
+    if (widget.surfaceStyle == GlassSurfaceStyle.solid &&
+        (_saturationController.isAnimating ||
+            _saturationController.value != 0.0)) {
+      _saturationController.value = 0.0;
+    }
+
     final oldGeometry = _measuredGeometry;
     _measuredGeometry = _buildGeometry();
     if (!_measuredGeometry.fitsContent) {
@@ -378,6 +384,13 @@ class _GlassModalSheetState extends State<GlassModalSheet>
   void _snapToState(GlassSheetState state,
       {bool animate = true, double velocity = 0}) {
     if (!mounted || _fitted.morphClosing) return;
+
+    // A refused dismissal settles back where the sheet rests instead.
+    if (state == GlassSheetState.hidden &&
+        _settledState != GlassSheetState.hidden &&
+        !(widget.canDismiss?.call() ?? true)) {
+      state = _settledState;
+    }
 
     if (widget.mode == GlassSheetMode.persistent &&
         state == GlassSheetState.hidden) {
@@ -582,12 +595,13 @@ class _GlassModalSheetState extends State<GlassModalSheet>
     // Haptic and saturation only fire for genuine sheet-level touches
     // (not for touches on child buttons that were suppressed above).
     final isFull = _currentState == GlassSheetState.full;
+    final isSolid = widget.surfaceStyle == GlassSurfaceStyle.solid;
 
     if (widget.enableInteractionGlow && !isFull) {
       HapticFeedback.selectionClick();
     }
 
-    if (widget.enableSaturationGlow && !isFull) {
+    if (widget.enableSaturationGlow && !isFull && !isSolid) {
       _saturationController.forward();
     }
 
@@ -1416,6 +1430,8 @@ class _GlassModalSheetState extends State<GlassModalSheet>
           bottomRadius: metrics.bottomRadius,
           showDragIndicator: widget.showDragIndicator,
           dragIndicatorColor: widget.dragIndicatorColor,
+          dragIndicatorSemanticLabel: widget.dragIndicatorSemanticLabel,
+          dragIndicatorSemanticHint: widget.dragIndicatorSemanticHint,
           dragIndicatorWidth: widget.dragIndicatorWidth,
           dragIndicatorHeight: widget.dragIndicatorHeight,
           dragIndicatorTopPadding: widget.dragIndicatorTopPadding,

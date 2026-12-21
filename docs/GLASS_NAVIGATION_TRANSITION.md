@@ -109,6 +109,20 @@ bar.
   calls, and what Pages-API routers handle correctly. Override with `onBack`
   for router-specific semantics such as go_router's `context.pop()`, or set
   `backButton: false` to suppress it.
+- **Long-pressing the back button opens navigation history.** Holding the
+  automatic pinned back button for `600 ms` triggers a selection haptic and
+  opens an anchored `GlassMenu` listing ancestor routes nearest-first (single
+  taps still pop immediately with zero delay). Users can lift and tap an
+  ancestor or keep holding and glide directly onto a row to jump via
+  `Navigator.popUntil`. Titles are resolved automatically from
+  `GlassAppBar.pinned` (`Text`/`RichText` `title` or explicit `routeTitle`),
+  `.navigationTitle(...)`, and `CupertinoPageRoute.title`, or customised via
+  `GlassNavigationShell.backHistoryTitleBuilder`. `GlassNavigationStack`
+  attaches a `GlassNavigationHistoryObserver` automatically; standalone
+  `GlassNavigationShell` setups that mix pinned and unpinned routes can pass
+  one to both `Navigator.observers` and `GlassNavigationShell.historyObserver`.
+  The menu is automatically suppressed when `onBack` is supplied, when
+  `enableBackButtonHistoryMenu` is `false`, or when no ancestor has a title.
 - **`leading` replaces the back button.** A non-empty `leading` stands in for
   it, which is UIKit's rule for `leftBarButtonItems` — *"A custom left item
   replaces the regular back button unless you set
@@ -423,9 +437,16 @@ that future.
   circular button's, so a single action is 2pt larger than a single `separate`
   one. Unifying them would resize every shipped one-action bar, so it is
   deliberately left for a major.
-- Two wide clusters can meet in the middle of the bar. iOS 27 answers this
-  with `UIBarButtonItem.visibilityPriority` and `ToolbarOverflowMenu`; nothing
-  here clamps or overflows yet.
+- When horizontal leading and trailing pinned clusters exceed the available bar
+  width, `GlassNavPinnedHost` collapses lower-priority items
+  (`GlassBarItem.visibilityPriority`: `low` → `standard` → `high`, preserving the
+  automatic back button) from the inner edge of the wider cluster (tie-breaking
+  to trailing) into a single trailing `•••` overflow menu. Passive
+  `GlassBarItem.custom` items without an `onTap` callback are only dropped at
+  `GlassBarItemVisibilityPriority.low`. If remaining uncollapsible items still
+  overlap at rest (`leading + trailing > available`, ignoring mid-transition
+  morphs and cross-fades), debug builds report a `FlutterError`. Vertical strip
+  overflow remains top-to-bottom FIFO.
 - Changing a pinned bar's `actions` in place via `setState` swaps the capsule's
   contents without animating the resize, and without materializing an item
   that appears or disappears. The effect is driven by route progress, and at

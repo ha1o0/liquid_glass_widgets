@@ -86,6 +86,7 @@ export 'widgets/containers/glass_container.dart';
 export 'widgets/containers/glass_divider.dart';
 export 'widgets/containers/glass_disclosure_group.dart';
 export 'widgets/containers/glass_grouped_section.dart';
+export 'widgets/containers/sliver_glass_grouped_section.dart';
 export 'widgets/containers/glass_list_tile.dart';
 export 'widgets/containers/glass_reorderable_list.dart';
 export 'widgets/containers/glass_stepper.dart';
@@ -102,9 +103,11 @@ export 'widgets/input/glass_text_field.dart';
 export 'widgets/interactive/glass_badge.dart';
 export 'widgets/interactive/glass_button.dart';
 export 'widgets/interactive/glass_chip.dart';
+export 'widgets/interactive/glass_color_well.dart';
 export 'widgets/interactive/glass_edit_button.dart';
 export 'widgets/interactive/glass_icon_button.dart';
 export 'widgets/interactive/glass_page_control.dart';
+export 'widgets/interactive/glass_palette_picker.dart';
 export 'widgets/interactive/glass_segmented_control.dart';
 export 'widgets/interactive/liquid_glass_scope.dart'
     show LiquidGlassScope, GlassBackgroundSource;
@@ -113,6 +116,7 @@ export 'widgets/interactive/glass_switch.dart';
 export 'widgets/interactive/glass_toggle.dart';
 export 'widgets/interactive/glass_pull_down_button.dart';
 export 'widgets/interactive/glass_button_group.dart';
+export 'types/glass_button_size.dart';
 export 'types/glass_button_style.dart';
 // Widgets - Feedback
 export 'widgets/feedback/glass_progress_indicator.dart';
@@ -121,6 +125,8 @@ export 'widgets/overlays/glass_action_sheet.dart';
 export 'widgets/overlays/glass_confirmation_dialog.dart';
 export 'widgets/overlays/glass_context_menu.dart';
 export 'widgets/overlays/glass_dialog.dart';
+export 'widgets/overlays/glass_edit_menu.dart';
+export 'widgets/overlays/glass_text_magnifier.dart';
 export 'widgets/overlays/glass_full_screen_cover.dart';
 export 'widgets/overlays/glass_menu.dart';
 export 'widgets/overlays/glass_menu_item.dart';
@@ -142,6 +148,7 @@ export 'widgets/overlays/glass_modal_sheet.dart'
         ScrollControllerProvider; // access scroll controller from sheet content
 export 'widgets/overlays/glass_toast.dart';
 export 'widgets/overlays/glass_popover.dart';
+export 'widgets/overlays/glass_tip.dart';
 // Widgets - Effects
 export 'widgets/effects/glass_materialize.dart';
 export 'widgets/effects/progressive_blur.dart' hide RenderProgressiveBlur;
@@ -150,6 +157,7 @@ export 'widgets/surfaces/glass_app_bar.dart';
 export 'widgets/surfaces/glass_bar_item.dart';
 export 'widgets/surfaces/glass_navigation_shell.dart'
     show
+        GlassNavigationHistoryObserver,
         GlassNavigationShell,
         GlassNavigationShellState,
         GlassNavBarRegistration;

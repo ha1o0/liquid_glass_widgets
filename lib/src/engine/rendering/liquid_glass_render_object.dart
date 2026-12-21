@@ -26,6 +26,13 @@ import '../render_liquid_glass_geometry.dart';
 import '../shader_image_filter.dart';
 import '../snap_rect_to_pixels.dart';
 
+@pragma('vm:prefer-inline')
+bool _isImageFilterTransform(RenderObject cursor) =>
+    cursor is RenderTransform &&
+    cursor.filterQuality != null &&
+    cursor.child != null &&
+    cursor.hasSize;
+
 /// Returns the nearest ancestor [RenderTransform] of [node] that paints via an
 /// [ImageFilterLayer] (`filterQuality != null`), such as Flutter's
 /// `CupertinoSheetRoute` `ScaleTransition`.
@@ -41,11 +48,8 @@ RenderTransform? findEnclosingImageFilterTransform(RenderObject node) {
   RenderObject? cursor = node.parent;
   while (cursor != null) {
     if (cursor is RenderGlassCoordinateRoot && cursor.enabled) return null;
-    if (cursor is RenderTransform &&
-        cursor.filterQuality != null &&
-        cursor.child != null &&
-        cursor.hasSize) {
-      return cursor;
+    if (_isImageFilterTransform(cursor)) {
+      return cursor as RenderTransform;
     }
     cursor = cursor.parent;
   }
@@ -61,11 +65,8 @@ RenderBox? findEnclosingPassSpace(RenderObject node) {
   RenderObject? cursor = node.parent;
   while (cursor != null) {
     if (cursor is RenderGlassCoordinateRoot && cursor.enabled) return cursor;
-    if (cursor is RenderTransform &&
-        cursor.filterQuality != null &&
-        cursor.child != null &&
-        cursor.hasSize) {
-      return cursor.child;
+    if (_isImageFilterTransform(cursor)) {
+      return (cursor as RenderTransform).child;
     }
     cursor = cursor.parent;
   }
@@ -112,6 +113,156 @@ Size _rootSurfaceSizeOf(RenderObject node) => switch (node.owner?.rootNode) {
       _ => Size.zero,
     };
 
+/// Implemented by internal render objects outside [RenderBackdropFilter] and
+/// [LiquidGlassRenderObject] that conditionally push a [BackdropFilterLayer]
+/// around their children (for example, `LightweightLiquidGlass`).
+abstract interface class BackdropPassProvider {
+  /// Local-space bounds of the active [BackdropFilterLayer] pass, or `null`
+  /// when painting directly into the enclosing pass.
+  Rect? get activeBackdropPassRectLocal;
+}
+
+@pragma('vm:prefer-inline')
+Rect? _boundedPassLocalRect(
+  RenderObject cursor, {
+  required bool passedThroughGlassShape,
+}) {
+  if (cursor is RenderBackdropFilter && cursor.hasSize) {
+    // Flutter's BackdropFilter opens a pass scoped to its own logical size.
+    return Offset.zero & cursor.size;
+  }
+  if (cursor case final BackdropPassProvider provider) {
+    return provider.activeBackdropPassRectLocal;
+  }
+  if (cursor is LiquidGlassRenderObject) {
+    if (passedThroughGlassShape || cursor.encloseDirectChildrenInPass) {
+      return cursor.backdropPassClipRectLocal;
+    }
+    return null;
+  }
+  if (cursor is RenderShaderMask && cursor.hasSize) {
+    return Offset.zero & cursor.size;
+  }
+  return _saveLayerClipRect(cursor);
+}
+
+@pragma('vm:prefer-inline')
+bool _isTranslucentAlpha(double opacity) {
+  final alpha = ui.Color.getAlphaFromOpacity(opacity);
+  return alpha > 0 && alpha < 255;
+}
+
+@pragma('vm:prefer-inline')
+bool _isTranslucentOpacityNode(RenderObject cursor) {
+  if (cursor is RenderOpacity) {
+    return _isTranslucentAlpha(cursor.opacity);
+  }
+  if (cursor is RenderSliverOpacity) {
+    return _isTranslucentAlpha(cursor.opacity);
+  }
+  if (cursor is RenderAnimatedOpacityMixin) {
+    return _isTranslucentAlpha(cursor.opacity.value);
+  }
+  return false;
+}
+
+/// Shared single-pass ancestor walk used by [findEnclosingBackdropPassRect],
+/// [hasEnclosingTranslucentOpacity], and
+/// [LiquidGlassRenderObject.resolveEnclosingPassForComposite].
+({Rect? passRect, bool inOpacityPass}) _walkEnclosingPass(
+  RenderObject node, {
+  required Size? rootSurfaceSize,
+  required bool includeOpacityAsPassRect,
+  required bool suppressPassRectInOpacity,
+  required bool computePassRect,
+}) {
+  RenderObject? cursor = node.parent;
+  bool passedThroughGlassShape = false;
+  RenderObject? passNode;
+  Rect? passLocal;
+  RenderTransform? filterTransform;
+  RenderGlassCoordinateRoot? coordinateRoot;
+  bool inOpacityPass = false;
+  bool hitBoundedBackdrop = false;
+
+  while (cursor != null) {
+    if (cursor is RenderGlassCoordinateRoot && cursor.enabled) {
+      coordinateRoot = cursor;
+      break;
+    }
+    if (_isImageFilterTransform(cursor)) {
+      filterTransform = cursor as RenderTransform;
+      break;
+    }
+    if (!hitBoundedBackdrop) {
+      if (cursor is RenderLiquidGlass) {
+        passedThroughGlassShape = true;
+      } else {
+        final local = _boundedPassLocalRect(
+          cursor,
+          passedThroughGlassShape: passedThroughGlassShape,
+        );
+        if (cursor is LiquidGlassRenderObject) {
+          passedThroughGlassShape = false;
+        }
+        if (local != null) {
+          hitBoundedBackdrop = true;
+          if (passNode == null) {
+            passNode = cursor;
+            passLocal = local;
+          }
+          if (!computePassRect) {
+            return (passRect: null, inOpacityPass: false);
+          }
+        } else if (_isTranslucentOpacityNode(cursor)) {
+          inOpacityPass = true;
+          if (!computePassRect) {
+            return (passRect: null, inOpacityPass: true);
+          }
+          if (includeOpacityAsPassRect &&
+              passNode == null &&
+              cursor is RenderBox &&
+              cursor.hasSize) {
+            passNode = cursor;
+            passLocal = Offset.zero & cursor.size;
+          }
+        }
+      }
+    }
+    cursor = cursor.parent;
+  }
+
+  if (!computePassRect) {
+    return (passRect: null, inOpacityPass: inOpacityPass);
+  }
+  if (inOpacityPass && suppressPassRectInOpacity) {
+    return (passRect: null, inOpacityPass: true);
+  }
+  if (passNode != null) {
+    final global = MatrixUtils.transformRect(
+      passNode.getTransformTo(filterTransform?.child ?? coordinateRoot),
+      passLocal!,
+    );
+    final surfaceSize = filterTransform != null
+        ? filterTransform.size
+        : coordinateRoot != null
+            ? coordinateRoot.size
+            : (rootSurfaceSize ?? _rootSurfaceSizeOf(node));
+    // Coverage never exceeds the enclosing surface.
+    return (
+      passRect: global.intersect(Offset.zero & surfaceSize),
+      inOpacityPass: inOpacityPass,
+    );
+  }
+  if (filterTransform != null) {
+    return (
+      passRect: Offset.zero & filterTransform.size,
+      inOpacityPass: inOpacityPass,
+    );
+  }
+  return (passRect: null, inOpacityPass: inOpacityPass);
+}
+
 /// Logical rect of the nearest enclosing Impeller compositor pass that a
 /// [BackdropFilterLayer] inside [node] samples from, or `null` when that pass
 /// is the root surface.
@@ -127,7 +278,8 @@ Size _rootSurfaceSizeOf(RenderObject node) => switch (node.owner?.rootNode) {
 ///      non-null when [node] is inside a [RenderLiquidGlass] shape (or when
 ///      `encloseDirectChildrenInPass` is true).
 ///   3. A [RenderShaderMask] (e.g. `GlassModalSheet`'s expanded top-fade mask).
-///   4. A translucent [RenderOpacity] / [RenderAnimatedOpacityMixin]
+///   4. When [includeOpacity] is `true` (default, used by `ProgressiveBlur`),
+///      a translucent [RenderOpacity] / [RenderAnimatedOpacityMixin]
 ///      (`0 < alpha < 255`) or a clip/physical widget with
 ///      [Clip.antiAliasWithSaveLayer].
 ///   5. A [RenderTransform] with non-null `filterQuality` (e.g.
@@ -135,94 +287,67 @@ Size _rootSurfaceSizeOf(RenderObject node) => switch (node.owner?.rootNode) {
 Rect? findEnclosingBackdropPassRect(
   RenderObject node, {
   Size? rootSurfaceSize,
-}) {
-  RenderObject? cursor = node.parent;
-  bool passedThroughGlassShape = false;
-  RenderObject? passNode;
-  Rect? passLocal;
-  RenderTransform? filterTransform;
-  RenderGlassCoordinateRoot? coordinateRoot;
-  while (cursor != null) {
-    if (cursor is RenderGlassCoordinateRoot && cursor.enabled) {
-      coordinateRoot = cursor;
-      break;
-    }
-    if (cursor is RenderTransform &&
-        cursor.filterQuality != null &&
-        cursor.child != null &&
-        cursor.hasSize) {
-      filterTransform = cursor;
-      break;
-    }
-    if (passNode == null) {
-      Rect? local;
-      if (cursor is RenderBackdropFilter && cursor.hasSize) {
-        // Flutter's BackdropFilter opens a pass scoped to its own logical size.
-        local = Offset.zero & cursor.size;
-      } else if (cursor is RenderLiquidGlass) {
-        passedThroughGlassShape = true;
-      } else if (cursor is LiquidGlassRenderObject) {
-        if (passedThroughGlassShape || cursor.encloseDirectChildrenInPass) {
-          local = cursor.backdropPassClipRectLocal;
-        }
-        passedThroughGlassShape = false;
-      } else if (cursor is RenderShaderMask && cursor.hasSize) {
-        local = Offset.zero & cursor.size;
-      } else if (cursor is RenderOpacity && cursor.hasSize) {
-        final alpha = ui.Color.getAlphaFromOpacity(cursor.opacity);
-        if (alpha > 0 && alpha < 255) {
-          local = Offset.zero & cursor.size;
-        }
-      } else if (cursor is RenderAnimatedOpacityMixin && cursor is RenderBox) {
-        final RenderBox box = cursor as RenderBox;
-        if (box.hasSize) {
-          final alpha = ui.Color.getAlphaFromOpacity(cursor.opacity.value);
-          if (alpha > 0 && alpha < 255) {
-            local = Offset.zero & box.size;
-          }
-        }
-      } else if (_saveLayerClipRect(cursor) case final clipRect?) {
-        local = clipRect;
-      }
-      if (local != null) {
-        passNode = cursor;
-        passLocal = local;
-      }
-    }
-    cursor = cursor.parent;
-  }
-  if (passNode != null) {
-    final global = MatrixUtils.transformRect(
-      passNode.getTransformTo(filterTransform?.child ?? coordinateRoot),
-      passLocal!,
-    );
-    final surfaceSize = filterTransform != null
-        ? filterTransform.size
-        : coordinateRoot != null
-            ? coordinateRoot.size
-            : (rootSurfaceSize ?? _rootSurfaceSizeOf(node));
-    // Coverage never exceeds the enclosing surface.
-    return global.intersect(Offset.zero & surfaceSize);
-  }
-  if (filterTransform != null) {
-    return Offset.zero & filterTransform.size;
-  }
-  return null;
-}
+  bool includeOpacity = true,
+}) =>
+    _walkEnclosingPass(
+      node,
+      rootSurfaceSize: rootSurfaceSize,
+      includeOpacityAsPassRect: includeOpacity,
+      suppressPassRectInOpacity: false,
+      computePassRect: true,
+    ).passRect;
+
+/// Returns `true` when [cursor] opens an Impeller compositor pass recognised by
+/// [findEnclosingBackdropPassRect] (including translucent opacity layers).
+bool isBackdropPassBoundary(
+  RenderObject cursor, {
+  required bool passedThroughGlassShape,
+}) =>
+    _boundedPassLocalRect(
+          cursor,
+          passedThroughGlassShape: passedThroughGlassShape,
+        ) !=
+        null ||
+    _isTranslucentOpacityNode(cursor);
+
+/// Returns `true` when [node] sits inside an enclosing translucent
+/// [RenderOpacity], [RenderSliverOpacity], or [RenderAnimatedOpacityMixin]
+/// (`0 < alpha < 255`) closer than any bounded backdrop pass
+/// ([RenderBackdropFilter], own-layer [LiquidGlassRenderObject], or
+/// [RenderTransform] with `filterQuality != null`).
+///
+/// Impeller allocates `OpacityLayer` as an unbounded tight-coverage `SaveLayer`
+/// whose origin shifts with child shadows, `clipExpansion`, or padding and
+/// whose buffer contains no backdrop from behind the opacity layer. Premium
+/// glass therefore bypasses `BackdropFilterLayer` and paints directly onto
+/// the canvas in Picture-local coordinates while translucent (#607).
+bool hasEnclosingTranslucentOpacity(RenderObject node) => _walkEnclosingPass(
+      node,
+      rootSurfaceSize: null,
+      includeOpacityAsPassRect: false,
+      suppressPassRectInOpacity: false,
+      computePassRect: false,
+    ).inOpacityPass;
 
 /// A render object that can assemble [RenderLiquidGlassGeometry] shapes and
 /// render them to the screen with the liquid glass effect.
 abstract class LiquidGlassRenderObject extends RenderProxyBox {
   LiquidGlassRenderObject({
     required GeometryRenderLink link,
-    this.renderShader,
+    FragmentShader? renderShader,
     required LiquidGlassSettings settings,
     required double devicePixelRatio,
+    double displayRefreshRate = 60.0,
     BackdropKey? backdropKey,
     ui.Image? captureImage,
     Offset captureOriginInScreenSpace = Offset.zero,
-  })  : _settings = settings,
+  })  : _renderShader = renderShader,
+        _settings = settings,
         _devicePixelRatio = devicePixelRatio,
+        _displayRefreshRate =
+            displayRefreshRate.isFinite && displayRefreshRate > 0.0
+                ? displayRefreshRate
+                : 60.0,
         _backdropKey = backdropKey,
         _captureImage = captureImage,
         _captureOriginInScreenSpace = captureOriginInScreenSpace,
@@ -232,7 +357,21 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
           -sin(settings.lightAngle),
         );
 
-  final FragmentShader? renderShader;
+  FragmentShader? _renderShader;
+
+  /// The render fragment shader, or `null` while still compiling lazily on
+  /// first mount.
+  FragmentShader? get renderShader => _renderShader;
+
+  set renderShader(FragmentShader? value) {
+    if (identical(_renderShader, value)) return;
+    final wasCompositing = alwaysNeedsCompositing;
+    _renderShader = value;
+    if (wasCompositing != alwaysNeedsCompositing) {
+      markNeedsCompositingBitsUpdate();
+    }
+    markNeedsPaint();
+  }
 
   /// Whether Pass-1b frost is active on the current paint/composite pass.
   ///
@@ -452,8 +591,22 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
   ///
   /// Returns null (→ uniforms reduce to current behaviour) when no such
   /// ancestor is found, i.e. the glass composes directly into the root pass.
-  Rect? enclosingBackdropPassRect() =>
-      findEnclosingBackdropPassRect(this, rootSurfaceSize: desiredMatteSize);
+  ///
+  /// Excludes translucent [RenderOpacity] / [RenderAnimatedOpacityMixin]
+  /// because Impeller allocates `OpacityLayer` as an unbounded tight-coverage
+  /// `SaveLayer` whose origin does not match the opacity widget's layout rect;
+  /// those are handled via [hasEnclosingTranslucentOpacity] and
+  /// [paintLiquidGlassInOpacityPass] instead (#607).
+  Rect? enclosingBackdropPassRect() => findEnclosingBackdropPassRect(
+        this,
+        rootSurfaceSize: desiredMatteSize,
+        includeOpacity: false,
+      );
+
+  /// Whether this layer currently sits under a translucent [RenderOpacity] or
+  /// [RenderAnimatedOpacityMixin] (`0 < alpha < 255`) closer than any bounded
+  /// backdrop pass.
+  bool enclosingTranslucentOpacity() => hasEnclosingTranslucentOpacity(this);
 
   late GeometryRenderLink _link;
   GeometryRenderLink get link => _link;
@@ -495,6 +648,21 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
     if (_devicePixelRatio == value) return;
     _devicePixelRatio = value;
     markNeedsPaint();
+  }
+
+  /// Active display refresh rate in Hz (e.g. `60.0`, `90.0`, `120.0`, `144.0`).
+  ///
+  /// Scales [animatingMattePixelBudget] inversely above 60 Hz so active morphs
+  /// keep a constant GPU pixel-throughput budget on high-refresh-rate screens
+  /// without decoupling optical updates from display motion.
+  double _displayRefreshRate;
+  double get displayRefreshRate => _displayRefreshRate;
+  set displayRefreshRate(double value) {
+    final normalized = value.isFinite && value > 0.0 ? value : 60.0;
+    if (_displayRefreshRate == normalized) return;
+    _displayRefreshRate = normalized;
+    // Resting mattes are always rasterized at full devicePixelRatio, so a
+    // refresh-rate change never requires repainting an idle surface.
   }
 
   /// The [BackdropKey] for blur-sharing via the layer's own [BackdropGroup].
@@ -614,14 +782,206 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
   @protected
   Rect? lastPaintPassRect;
 
+  /// Whether the current [paint] pass detected an enclosing translucent
+  /// [RenderOpacity] / [RenderAnimatedOpacityMixin] (`0 < alpha < 255`) closer
+  /// than any bounded backdrop pass (#607).
+  @protected
+  bool lastPaintInOpacityPass = false;
+
+  // Lightweight boundary-crossing listener tracking for ancestor
+  // RenderAnimatedOpacityMixin (FadeTransition) nodes. Zero allocations and
+  // zero listeners when no FadeTransition sits above this layer; only calls
+  // markNeedsPaint() when alpha crosses the 255 <-> 1..254 boundary.
+  Animation<double>? _primaryOpacityAnim;
+  List<Animation<double>>? _extraOpacityAnims;
+  bool _paintedOpacityTranslucent = false;
+
+  void _detachOpacityListeners() {
+    if (_primaryOpacityAnim != null) {
+      _primaryOpacityAnim!.removeListener(_onAncestorOpacityChanged);
+      _primaryOpacityAnim = null;
+    }
+    if (_extraOpacityAnims != null) {
+      for (final anim in _extraOpacityAnims!) {
+        anim.removeListener(_onAncestorOpacityChanged);
+      }
+      _extraOpacityAnims = null;
+    }
+  }
+
+  void _onAncestorOpacityChanged() {
+    if (!attached || _captureImage != null) return;
+    bool anyZero = false;
+    bool anyTranslucent = false;
+    void inspect(Animation<double> anim) {
+      final alpha = ui.Color.getAlphaFromOpacity(anim.value);
+      if (alpha == 0) {
+        anyZero = true;
+      } else if (alpha < 255) {
+        anyTranslucent = true;
+      }
+    }
+
+    final primary = _primaryOpacityAnim;
+    if (primary != null) inspect(primary);
+    final extras = _extraOpacityAnims;
+    if (extras != null) {
+      for (final anim in extras) {
+        inspect(anim);
+      }
+    }
+    // While alpha == 0, RenderAnimatedOpacity skips painting its child; retain
+    // _paintedOpacityTranslucent so returning to 0..254 or 255 triggers a
+    // repaint only if the target mode differs from the last paint.
+    if (anyZero) return;
+    final effectiveTranslucent =
+        anyTranslucent || enclosingTranslucentOpacity();
+    if (effectiveTranslucent != _paintedOpacityTranslucent) {
+      _paintedOpacityTranslucent = effectiveTranslucent;
+      markNeedsPaint();
+    }
+  }
+
+  /// Single-pass ancestor walk used during compositing (`_updateAtComposite`,
+  /// `_queryHoistComposite`) to resolve both [passRect] and [inOpacityPass] in
+  /// one traversal without touching listener state or allocating.
+  @protected
+  ({Rect? passRect, bool inOpacityPass}) resolveEnclosingPassForComposite() =>
+      _walkEnclosingPass(
+        this,
+        rootSurfaceSize: desiredMatteSize,
+        includeOpacityAsPassRect: false,
+        suppressPassRectInOpacity: true,
+        computePassRect: true,
+      );
+
+  /// Single-pass ancestor walk run once per [paint] call: resolves both the
+  /// bounded enclosing backdrop pass rect (if any) and whether a closer
+  /// translucent opacity pass exists, while keeping [RenderAnimatedOpacityMixin]
+  /// boundary listeners synchronized with zero heap allocation on the common
+  /// (0- or 1-FadeTransition) paths.
+  ({Rect? passRect, bool inOpacityPass}) _resolveEnclosingPassForPaint() {
+    RenderObject? cursor = parent;
+    bool passedThroughGlassShape = false;
+    RenderObject? passNode;
+    Rect? passLocal;
+    RenderTransform? filterTransform;
+    bool inOpacityPass = false;
+    Animation<double>? foundPrimary;
+    List<Animation<double>>? foundExtras;
+    bool hitBoundedBackdrop = false;
+
+    while (cursor != null) {
+      if (_isImageFilterTransform(cursor)) {
+        filterTransform = cursor as RenderTransform;
+        break;
+      }
+      if (!hitBoundedBackdrop) {
+        if (cursor is RenderLiquidGlass) {
+          passedThroughGlassShape = true;
+        } else {
+          final local = _boundedPassLocalRect(
+            cursor,
+            passedThroughGlassShape: passedThroughGlassShape,
+          );
+          if (cursor is LiquidGlassRenderObject) {
+            passedThroughGlassShape = false;
+          }
+          if (local != null) {
+            hitBoundedBackdrop = true;
+            if (passNode == null) {
+              passNode = cursor;
+              passLocal = local;
+            }
+          } else {
+            if (cursor is RenderAnimatedOpacityMixin) {
+              final anim = cursor.opacity;
+              if (foundPrimary == null) {
+                foundPrimary = anim;
+              } else if (!identical(foundPrimary, anim)) {
+                foundExtras ??= <Animation<double>>[];
+                if (!foundExtras.contains(anim)) {
+                  foundExtras.add(anim);
+                }
+              }
+            }
+            if (_isTranslucentOpacityNode(cursor)) {
+              inOpacityPass = true;
+            }
+          }
+        }
+      }
+      cursor = cursor.parent;
+    }
+
+    // Sync FadeTransition listeners with zero churn when ancestors are unchanged.
+    final bool sameSingle = identical(foundPrimary, _primaryOpacityAnim) &&
+        foundExtras == null &&
+        _extraOpacityAnims == null;
+    if (!sameSingle) {
+      bool sameMulti = identical(foundPrimary, _primaryOpacityAnim) &&
+          foundExtras != null &&
+          _extraOpacityAnims != null &&
+          foundExtras.length == _extraOpacityAnims!.length;
+      if (sameMulti) {
+        for (var i = 0; i < foundExtras.length; i++) {
+          if (!identical(foundExtras[i], _extraOpacityAnims![i])) {
+            sameMulti = false;
+            break;
+          }
+        }
+      }
+      if (!sameMulti) {
+        _detachOpacityListeners();
+        if (foundPrimary != null) {
+          _primaryOpacityAnim = foundPrimary;
+          foundPrimary.addListener(_onAncestorOpacityChanged);
+        }
+        if (foundExtras != null) {
+          _extraOpacityAnims = foundExtras;
+          for (final anim in foundExtras) {
+            anim.addListener(_onAncestorOpacityChanged);
+          }
+        }
+      }
+    }
+    _paintedOpacityTranslucent = inOpacityPass;
+
+    if (inOpacityPass) {
+      return (passRect: null, inOpacityPass: true);
+    }
+    if (passNode != null) {
+      final global = MatrixUtils.transformRect(
+        passNode.getTransformTo(filterTransform?.child),
+        passLocal!,
+      );
+      final surfaceSize =
+          filterTransform != null ? filterTransform.size : desiredMatteSize;
+      return (
+        passRect: global.intersect(Offset.zero & surfaceSize),
+        inOpacityPass: false,
+      );
+    }
+    if (filterTransform != null) {
+      return (
+        passRect: Offset.zero & filterTransform.size,
+        inOpacityPass: false,
+      );
+    }
+    return (passRect: null, inOpacityPass: false);
+  }
+
   double _resolveShortestSideLogical() {
     double maxShortest = 0.0;
     for (final entry in _shapesWithGeometry) {
       if (!entry.$1.attached) continue;
       final shapes = entry.$2.shapes;
+      // A followed geometry's shapes are drawn at the followed scale.
+      final followedScale = entry.$1.followedTransform?.storage[0] ?? 1.0;
       if (shapes.isNotEmpty) {
         for (final shape in shapes) {
-          final s = shape.shapeBounds.shortestSide;
+          if (shape.isCutout) continue;
+          final s = shape.shapeBounds.shortestSide * followedScale;
           if (s > maxShortest) maxShortest = s;
         }
       } else {
@@ -640,23 +1000,42 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
   @protected
   Rect get geometryLocalBounds => _geometryLocalBounds;
 
-  /// Physical-pixel budget for [_geometryImage] while its shape is animating.
-  /// See [_matteDevicePixelRatio].
+  /// Baseline physical-pixel budget for [_geometryImage] while its shape is
+  /// animating on a 60 Hz display. See [animatingMattePixelBudget].
   static const double _kAnimatingMattePixelBudget = 1024 * 1024;
 
-  /// The pixel ratio [_geometryImage] was rasterized at. Equal to
-  /// [devicePixelRatio] unless the matte was capped.
-  double _geometryImageDevicePixelRatio = 1;
+  /// Lower floor for [animatingMattePixelBudget] on ultra-high-refresh-rate
+  /// displays (e.g. 144–240 Hz) so moving morph edges remain crisp.
+  static const double _kMinAnimatingMattePixelBudget = 512 * 512;
+
+  /// Physical-pixel budget for [_geometryImage] while its shape is animating.
+  ///
+  /// At `<= 60 Hz` this equals `1024 × 1024` (`1,048,576` px). Above `60 Hz`
+  /// it scales inversely with [displayRefreshRate] (e.g. `512 × 1024` px at
+  /// `120 Hz`, `~437 × 1024` px at `144 Hz`, floored at `512 × 512` px) so
+  /// high-refresh-rate morphs keep the same per-second GPU pixel throughput as
+  /// 60 Hz while resting surfaces always settle at full [devicePixelRatio].
+  @visibleForTesting
+  double get animatingMattePixelBudget {
+    final hz = _displayRefreshRate;
+    if (!hz.isFinite || hz <= 60.0) return _kAnimatingMattePixelBudget;
+    return max(
+      _kMinAnimatingMattePixelBudget,
+      _kAnimatingMattePixelBudget * (60.0 / hz),
+    );
+  }
 
   /// Whether the previous paint rebuilt [_geometryImage]. A rebuild on the
   /// paint right after a rebuild means the shape is animating.
   bool _rebuiltGeometryLastPaint = false;
 
-  /// Whether [_geometryImage] was rasterized below [devicePixelRatio] and
-  /// still owes a full-resolution rebuild once the shape comes to rest.
-  bool _geometryImageCapped = false;
+  /// Whether [_geometryImage] was built for an animating shape and still owes
+  /// a rebuild once the shape comes to rest: it was rasterized below
+  /// [devicePixelRatio], or its shapes were replayed where a resting matte
+  /// rasterizes them on their own (see [rasterizeGeometryMattesSeparately]).
+  bool _geometryImageUnsettled = false;
 
-  /// Whether the paint that settles a capped matte is already requested.
+  /// Whether the paint that settles an unsettled matte is already requested.
   bool _settleGeometryScheduled = false;
 
   /// The shape transforms [_geometryImage] was rasterized with, relative to
@@ -674,13 +1053,18 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
   @override
   @mustCallSuper
   void detach() {
+    _detachOpacityListeners();
     backdropPassClipRectLocal = null;
+    lastPaintInOpacityPass = false;
+    _paintedOpacityTranslucent = false;
     // Reset transient paint-state flags so a re-attached surface always starts
     // its first paint at full resolution, without inheriting stale animation
     // state (e.g. a surface that was animating when removed would otherwise
     // cap its first post-reattach matte).
     _rebuiltGeometryLastPaint = false;
     _settleGeometryScheduled = false;
+    _settleFollowedScheduled = false;
+    _followingTransforms.clear();
     super.detach();
   }
 
@@ -709,6 +1093,174 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
   final _shapesWithGeometry =
       <(RenderLiquidGlassGeometry, GeometryCache, Matrix4)>[];
 
+  static final Matrix4 _kIdentityTransform = Matrix4.identity();
+
+  /// [_geometryLocalBounds] as it was when [_geometryImage] was built.
+  ///
+  /// While the matte follows a uniform scale of its geometries,
+  /// [_geometryLocalBounds] is this rect mapped through that transform, so
+  /// every consumer of it (shader uniforms, the opacity pass, the capture
+  /// path) draws the existing matte where the geometries are now.
+  Rect _matteBuiltBounds = Rect.zero;
+
+  /// Whether the paint that settles a followed matte is already requested.
+  bool _settleFollowedScheduled = false;
+
+  /// The single uniform scale + translation (in this render object's space)
+  /// that maps every geometry from where [_geometryImage] was built to where
+  /// it is drawn now.
+  ///
+  /// Returns the identity when nothing moved, and `null` when no single
+  /// transform does it, the geometries were only translated, or following the
+  /// scale would move a feature by more than
+  /// [RenderLiquidGlassGeometry.maxFollowedScaleErrorPixels] — the matte must
+  /// then be rebuilt.
+  Matrix4? _matteFollowTransform() {
+    if (_geometryImage == null ||
+        _geometryImageTransforms.length != _shapesWithGeometry.length) {
+      return null;
+    }
+    if (_sameTransformsAsMatte()) return _kIdentityTransform;
+    Matrix4? followed;
+    for (var i = 0; i < _shapesWithGeometry.length; i++) {
+      final inverse = Matrix4.tryInvert(_geometryImageTransforms[i]);
+      if (inverse == null) return null;
+      final step = _shapesWithGeometry[i].$3.multiplied(inverse);
+      followed ??= step;
+      if (!isUniformScaleAndTranslation(step) ||
+          !nearlyEqualTransforms(step, followed)) {
+        return null;
+      }
+    }
+    if (followed == null) return null;
+    // Absorb floating-point residuals from [Matrix4.tryInvert] / composition
+    // when geometries are back at where [_geometryImage] was built.
+    if (nearlyEqualTransforms(followed, _kIdentityTransform)) {
+      return _kIdentityTransform;
+    }
+    // A pure translation (scale 1) is rebuilt in the same frame, as before —
+    // see `RenderLiquidGlassGeometry._transformFollowing` for why.
+    final scale = followed.storage[0];
+    if ((scale - 1).abs() < 1e-9) {
+      return null;
+    }
+    // Enforce the same half-pixel feature-error bound as
+    // `RenderLiquidGlassGeometry._transformFollowing` so a large scale between
+    // this layer and a blend group (e.g. a 0.2x -> 1.0x zoom) cannot stretch a
+    // low-resolution matte indefinitely. A 1e-4 slack avoids 1-ULP disagreement
+    // when the geometry already passed the intra-group bound.
+    var deepest = 0.0;
+    for (var i = 0; i < _shapesWithGeometry.length; i++) {
+      final builtScale = _geometryImageTransforms[i].storage[0].abs();
+      final shapes = _shapesWithGeometry[i].$2.shapes;
+      if (shapes.isNotEmpty) {
+        for (final shape in shapes) {
+          if (shape.isCutout) continue;
+          deepest =
+              max(deepest, shape.shapeBounds.shortestSide * builtScale / 2);
+        }
+      } else {
+        deepest = max(deepest, _matteBuiltBounds.shortestSide / 2);
+      }
+    }
+    final errorPixels = (scale - 1).abs() * deepest * devicePixelRatio;
+    if (errorPixels >
+        RenderLiquidGlassGeometry.maxFollowedScaleErrorPixels + 1e-4) {
+      return null;
+    }
+    return followed;
+  }
+
+  void _drawMatteFollowing(Matrix4 followed) {
+    _geometryLocalBounds = followed.isIdentity()
+        ? _matteBuiltBounds
+        : MatrixUtils.transformRect(followed, _matteBuiltBounds);
+  }
+
+  bool _hasFollowedGeometry() {
+    for (final entry in _shapesWithGeometry) {
+      if (entry.$1.followedTransform != null) return true;
+    }
+    return false;
+  }
+
+  /// Whether the matte drawn by this paint was built for a position other
+  /// than where its geometries are now.
+  bool _drawsFollowedMatte() =>
+      (!identical(_geometryLocalBounds, _matteBuiltBounds) &&
+          _geometryLocalBounds != _matteBuiltBounds) ||
+      _hasFollowedGeometry();
+
+  /// The geometry transforms composed by the last paint that drew a
+  /// followed matte.
+  final List<Matrix4> _followingTransforms = [];
+
+  bool _sameAsFollowingTransforms() {
+    if (_followingTransforms.isEmpty ||
+        _followingTransforms.length != _shapesWithGeometry.length) {
+      return false;
+    }
+    for (var i = 0; i < _followingTransforms.length; i++) {
+      if (!nearlyEqualTransforms(
+        _followingTransforms[i],
+        _shapesWithGeometry[i].$3,
+      )) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void _recordFollowingTransforms() {
+    _followingTransforms.clear();
+    for (final entry in _shapesWithGeometry) {
+      _followingTransforms.add(entry.$3);
+    }
+  }
+
+  /// Requests one more paint after drawing a followed matte. While the scale
+  /// keeps changing, this coalesces into the next animation frame; once the
+  /// shapes come to rest, that paint sees unchanged transforms and rebuilds
+  /// the matte directly at their resting place.
+  void _scheduleFollowedSettle() {
+    if (_settleFollowedScheduled) return;
+    _settleFollowedScheduled = true;
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      _settleFollowedScheduled = false;
+      if (attached && _followingTransforms.isNotEmpty) markNeedsPaint();
+    });
+  }
+
+  /// Rebuilds any geometry currently following a scale and re-gathers
+  /// [_shapesWithGeometry] and its combined bounding rect.
+  Rect? _gatherShapesWithGeometry({bool forceRebuildFollowed = false}) {
+    _shapesWithGeometry.clear();
+    Rect? boundingBox;
+    for (final geometryRo in link.shapes) {
+      if (forceRebuildFollowed) {
+        geometryRo.rebuildFollowedGeometry();
+      }
+      final geometry = geometryRo.maybeRebuildGeometry();
+      if (geometry == null) continue;
+
+      final transform = geometryRo.getTransformTo(this);
+      // A geometry following its shapes is drawn through their scale.
+      if (geometryRo.followedTransform case final followed?) {
+        transform.multiply(followed);
+      }
+      _shapesWithGeometry.add((geometryRo, geometry, transform));
+
+      final geoBounds = MatrixUtils.transformRect(
+        transform,
+        geometry.bounds,
+      );
+      boundingBox = boundingBox == null
+          ? geoBounds
+          : boundingBox.expandToInclude(geoBounds);
+    }
+    return boundingBox;
+  }
+
   bool _sameTransformsAsMatte() {
     if (_geometryImageTransforms.length != _shapesWithGeometry.length) {
       return false;
@@ -735,11 +1287,16 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
     }
     try {
       for (var i = 0; i < shapes.length; i++) {
-        if (!shapes[i].attached ||
-            !MatrixUtils.matrixEquals(
-              shapes[i].getTransformTo(this),
-              _geometryImageTransforms[i],
-            )) {
+        if (!shapes[i].attached) return false;
+        final transform = shapes[i].getTransformTo(this);
+        // Compose the followed transform exactly as paint() does.
+        if (shapes[i].followedTransform case final followed?) {
+          transform.multiply(followed);
+        }
+        if (!MatrixUtils.matrixEquals(
+          transform,
+          _geometryImageTransforms[i],
+        )) {
           return false;
         }
       }
@@ -751,6 +1308,33 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
 
   // MARK: Painting
 
+  /// Paints a calibrated shader-free fallback while [renderShader] or any
+  /// descendant [RenderLiquidGlassGeometry.geometryShader] is still compiling
+  /// lazily on first mount, keeping child content visible with zero Element
+  /// subtree remounts.
+  @protected
+  void paintLoadingFallback(
+    PaintingContext context,
+    Offset offset,
+    List<(RenderLiquidGlassGeometry, List<ShapeGeometry>, Path, Matrix4)>
+        shapes,
+    Rect boundingBox,
+  ) {
+    for (final (geometryRo, _, _, _) in shapes) {
+      if (!geometryRo.attached) continue;
+      geometryRo.paintShapeContents(this, context, offset, insideGlass: true);
+    }
+    for (final (geometryRo, _, _, _) in shapes) {
+      if (!geometryRo.attached) continue;
+      geometryRo.paintShapeContents(this, context, offset, insideGlass: false);
+    }
+  }
+
+  /// Called by [paint] on entering the full shader path so subclasses can
+  /// release any transient layers allocated by [paintLoadingFallback].
+  @protected
+  void releaseLoadingFallbackLayers() {}
+
   @override
   @nonVirtual
   void paint(PaintingContext context, Offset offset) {
@@ -759,26 +1343,52 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
     // prevent use-after-free on Mali GPU Vulkan resources.
     if (!attached) return;
 
-    _shapesWithGeometry.clear();
-
-    Rect? boundingBox;
-
-    for (final geometryRo in link.shapes) {
-      final geometry = geometryRo.maybeRebuildGeometry();
-
-      if (geometry == null) continue;
-
-      final transform = geometryRo.getTransformTo(this);
-      _shapesWithGeometry.add((geometryRo, geometry, transform));
-
-      final geoBounds = MatrixUtils.transformRect(
-        transform,
-        geometry.bounds,
-      );
-      boundingBox = boundingBox == null
-          ? geoBounds
-          : boundingBox.expandToInclude(geoBounds);
+    // Lazy shader initialization path: while either the render shader or any
+    // blend group's geometry shader is still compiling asynchronously, skip
+    // GPU matte allocation and paint a calibrated shader-free fallback so the
+    // surface and all children are visible from frame 0 with zero remounts.
+    var allShadersReady = renderShader != null;
+    if (allShadersReady) {
+      for (final geometryRo in link.shapes) {
+        if (geometryRo.attached && geometryRo.geometryShader == null) {
+          allShadersReady = false;
+          break;
+        }
+      }
     }
+    if (!allShadersReady) {
+      _clearGeometryImage();
+      final fallbackShapes =
+          <(RenderLiquidGlassGeometry, List<ShapeGeometry>, Path, Matrix4)>[];
+      Rect? fallbackBounds;
+      for (final geometryRo in link.shapes) {
+        if (!geometryRo.attached) continue;
+        final (layerBounds, shapeList, _) = geometryRo.gatherShapeData();
+        if (shapeList.isEmpty || layerBounds.isEmpty || !layerBounds.isFinite) {
+          continue;
+        }
+        final transform = geometryRo.getTransformTo(this);
+        final path = geometryRo.getPath(shapeList);
+        fallbackShapes.add((geometryRo, shapeList, path, transform));
+        final geoBounds = MatrixUtils.transformRect(transform, layerBounds);
+        fallbackBounds = fallbackBounds == null
+            ? geoBounds
+            : fallbackBounds.expandToInclude(geoBounds);
+      }
+      if (fallbackBounds != null &&
+          !fallbackBounds.isEmpty &&
+          fallbackBounds.isFinite) {
+        backdropPassClipRectLocal = null;
+        _paintBounds = fallbackBounds;
+        paintLoadingFallback(context, offset, fallbackShapes, fallbackBounds);
+      }
+      super.paint(context, offset);
+      return;
+    }
+
+    releaseLoadingFallbackLayers();
+
+    Rect? boundingBox = _gatherShapesWithGeometry();
 
     if (boundingBox == null || boundingBox.isEmpty || !boundingBox.isFinite) {
       _clearGeometryImage();
@@ -837,10 +1447,13 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
       return;
     }
 
+    // Geometries that were scaled together keep the matte, drawn through that
+    // scale, instead of rasterizing a new matte on every frame of it.
+    final matteFollow = _matteFollowTransform();
     final rebuildGeometry = needsGeometryUpdate ||
         _geometryImage == null ||
         link._dirty ||
-        !_sameTransformsAsMatte();
+        matteFollow == null;
     if (rebuildGeometry) {
       link._dirty = false;
       needsGeometryUpdate = false;
@@ -860,11 +1473,50 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
       // The image is now current — no latency. On the very first frame there
       // is no previous image — fall through to the early-return below via the
       // null check on _geometryImage.
-    } else if (_geometryImageCapped) {
-      // The shape came to rest on a capped matte: settle at full resolution.
+    } else if (_geometryImageUnsettled) {
+      // The shape came to rest on an animation matte: settle it. If any
+      // geometry inside is also followed and already still, settle both in
+      // this single paint.
+      if (_hasFollowedGeometry() && _sameAsFollowingTransforms()) {
+        final settledBounds =
+            _gatherShapesWithGeometry(forceRebuildFollowed: true);
+        if (settledBounds != null &&
+            !settledBounds.isEmpty &&
+            settledBounds.isFinite) {
+          boundingBox = settledBounds;
+          _paintBounds = settledBounds;
+        }
+        link._dirty = false;
+        needsGeometryUpdate = false;
+      }
       _updateGeometrySync(_shapesWithGeometry, boundingBox, capped: false);
+    } else if ((!matteFollow.isIdentity() || _hasFollowedGeometry()) &&
+        _sameAsFollowingTransforms()) {
+      // Two consecutive paints drew a followed matte at the same transforms:
+      // the shapes have come to rest, so settle the matte here in this frame.
+      final settledBounds =
+          _gatherShapesWithGeometry(forceRebuildFollowed: true);
+      if (settledBounds != null &&
+          !settledBounds.isEmpty &&
+          settledBounds.isFinite) {
+        boundingBox = settledBounds;
+        _paintBounds = settledBounds;
+      }
+      link._dirty = false;
+      needsGeometryUpdate = false;
+      _updateGeometrySync(_shapesWithGeometry, boundingBox, capped: false);
+    } else {
+      // Draw the existing matte through the scale.
+      _drawMatteFollowing(matteFollow);
     }
     _rebuiltGeometryLastPaint = rebuildGeometry;
+    // A followed matte is rebuilt once the shapes stop.
+    if (_drawsFollowedMatte()) {
+      _recordFollowingTransforms();
+      _scheduleFollowedSettle();
+    } else {
+      _followingTransforms.clear();
+    }
 
     if (debugPaintLiquidGlassGeometry) {
       _debugPaintGeometry(context, offset);
@@ -897,27 +1549,49 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
 
         final screenTransform =
             paintScreenTransformHint ?? computePassTransform();
-        final passRect = enclosingBackdropPassRect();
+        final Rect? passRect;
+        final bool inOpacityPass;
+        if (_captureImage != null) {
+          // Capture-mode layers draw directly onto canvas from captureImage and
+          // never use paintLiquidGlassInOpacityPass, so detach any ancestor
+          // FadeTransition listeners to avoid spurious boundary repaints.
+          _detachOpacityListeners();
+          _paintedOpacityTranslucent = false;
+          passRect = enclosingBackdropPassRect();
+          inOpacityPass = false;
+        } else {
+          final resolvedPass = _resolveEnclosingPassForPaint();
+          passRect = resolvedPass.passRect;
+          inOpacityPass = resolvedPass.inOpacityPass;
+        }
         lastPaintScreenTransform = screenTransform;
         lastPaintPassRect = passRect;
-        writeScreenUniformsWith(
-          screenTransform: screenTransform,
-          passLogical: passRect,
-        );
+        lastPaintInOpacityPass = inOpacityPass;
 
-        renderShader!.setImageSampler(
-          1,
-          geometryImage,
-          filterQuality: FilterQuality.medium,
-        );
-        _writeMaterialUniforms(
-          renderShader!,
-          dpr: dpr,
-          scale: scale,
-          captureOffset: Offset.zero,
-          isCapture: false,
-          hardwareBilinear: probeShaderFilterQuality(renderShader!),
-        );
+        if (!inOpacityPass) {
+          writeScreenUniformsWith(
+            screenTransform: screenTransform,
+            passLogical: passRect,
+          );
+
+          renderShader!.setImageSampler(
+            1,
+            geometryImage,
+            filterQuality: FilterQuality.medium,
+          );
+          _writeMaterialUniforms(
+            renderShader!,
+            dpr: dpr,
+            scale: scale,
+            captureOffset: Offset.zero,
+            isCapture: false,
+            hardwareBilinear: probeShaderFilterQuality(renderShader!),
+          );
+        } else {
+          frostActive = false;
+          frostRowsBasePath = null;
+          frostRowsPhaseOffsetY = 0.0;
+        }
         paintLiquidGlass(
           context,
           offset,
@@ -1040,11 +1714,14 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
     required Offset captureOffset,
     required bool isCapture,
     required bool hardwareBilinear,
+    Color? backgroundFallbackOverride,
+    bool forcePassthrough = false,
   }) {
     final s = settings;
     final face = resolvedFaceOptics;
     final gc = s.effectiveGlassColor;
-    final b = s.platformViewFallbackColor ??
+    final b = backgroundFallbackOverride ??
+        s.platformViewFallbackColor ??
         s.effectiveBackerColor ??
         const Color(0x00000000);
     final warp = s.lensWarp;
@@ -1085,7 +1762,10 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
     // Slots 32-33: uPlatformViewMode, uBodyMode.
     shader.setFloat(
       32,
-      s.platformViewMode == PlatformViewGlassMode.passthrough ? 1.0 : 0.0,
+      (forcePassthrough ||
+              s.platformViewMode == PlatformViewGlassMode.passthrough)
+          ? 1.0
+          : 0.0,
     );
     shader.setFloat(33, s.bodyMode == GlassBodyMode.clear ? 1.0 : 0.0);
     // Slots 37-40: uRimConfig + uLensModel.
@@ -1163,7 +1843,9 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
   void _clearGeometryImage() {
     _geometryImage?.dispose();
     _geometryImage = null;
-    _geometryImageCapped = false;
+    _matteBuiltBounds = Rect.zero;
+    _geometryImageUnsettled = false;
+    _followingTransforms.clear();
   }
 
   /// Subclasses implement the actual glass rendering
@@ -1292,6 +1974,187 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
     paintShapeContents(context, offset, shapes, insideGlass: false);
   }
 
+  // Lazily created, ref-counted 1×1 transparent texture bound to sampler slot 0
+  // during [paintLiquidGlassInOpacityPass]. Zero GPU allocation until an
+  // opacity pass is painted, and deterministically disposed when the last
+  // consumer disposes (preventing Mali Vulkan isolate-shutdown retention and
+  // leak_tracker warnings).
+  static ui.Image? _opacityDummyImage;
+  static int _opacityDummyRefCount = 0;
+  bool _holdsOpacityDummyRef = false;
+
+  /// Number of live [LiquidGlassRenderObject] instances currently holding a
+  /// reference to the shared 1×1 opacity fallback texture, for tests.
+  @visibleForTesting
+  static int get debugOpacityDummyRefCount => _opacityDummyRefCount;
+
+  /// Whether the shared 1×1 opacity fallback texture is currently allocated,
+  /// for tests.
+  @visibleForTesting
+  static bool get debugHasOpacityDummyImage => _opacityDummyImage != null;
+
+  ui.Image _acquireOpacityDummyImage() {
+    var existing = _opacityDummyImage;
+    if (existing == null) {
+      final recorder = ui.PictureRecorder();
+      ui.Canvas(recorder);
+      final picture = recorder.endRecording();
+      existing = picture.toImageSync(1, 1);
+      picture.dispose();
+      _opacityDummyImage = existing;
+      _opacityDummyRefCount = 1;
+      _holdsOpacityDummyRef = true;
+      return existing;
+    }
+    if (!_holdsOpacityDummyRef) {
+      _holdsOpacityDummyRef = true;
+      _opacityDummyRefCount++;
+    }
+    return existing;
+  }
+
+  void _releaseOpacityDummyImage() {
+    if (!_holdsOpacityDummyRef) return;
+    _holdsOpacityDummyRef = false;
+    if (_opacityDummyRefCount > 0) {
+      _opacityDummyRefCount--;
+    }
+    if (_opacityDummyRefCount == 0) {
+      _opacityDummyImage?.dispose();
+      _opacityDummyImage = null;
+    }
+  }
+
+  /// Releases the cached 1×1 transparent texture used by the opacity-pass
+  /// fallback, for tests.
+  @visibleForTesting
+  static void resetOpacityDummyImageForTesting() {
+    _opacityDummyImage?.dispose();
+    _opacityDummyImage = null;
+    _opacityDummyRefCount = 0;
+  }
+
+  Color _resolveOpacityFallbackColor() {
+    final s = settings;
+    if (s.platformViewFallbackColor case final fallback? when fallback.a > 0) {
+      return fallback;
+    }
+    if (s.bodyMode == GlassBodyMode.clear) {
+      return const Color.fromARGB(36, 255, 255, 255);
+    }
+    final face = resolvedFaceOptics;
+    if (face.isActive) {
+      return face.faceFillAlpha >= 0
+          ? const Color.fromARGB(92, 248, 248, 250)
+          : const Color.fromARGB(108, 44, 44, 48);
+    }
+    final gc = s.effectiveGlassColor;
+    if (gc.a > 0.05) {
+      return gc.withValues(alpha: (gc.a * 1.4).clamp(0.28, 0.55));
+    }
+    return const Color.fromARGB(92, 248, 248, 250);
+  }
+
+  /// Direct-canvas paint path used when an enclosing [RenderOpacity] or
+  /// [RenderAnimatedOpacityMixin] (`0 < alpha < 255`) wraps this glass layer
+  /// (#607).
+  ///
+  /// Impeller allocates `OpacityLayer` as an unbounded tight-coverage
+  /// `SaveLayer` whose origin shifts with child shadows / `clipExpansion` /
+  /// padding and whose offscreen buffer holds no screen backdrop. Drawing
+  /// [renderShader] directly onto [context.canvas] maps `FlutterFragCoord()`
+  /// via `canvas.getTransform()` in Picture-local coordinates — invariant to
+  /// `OpacityLayer`'s subpass origin — while keeping the exact SDF silhouette,
+  /// rim lighting, hairline, and smooth alpha fade with child content.
+  @protected
+  void paintLiquidGlassInOpacityPass(
+    PaintingContext context,
+    Offset offset,
+    List<(RenderLiquidGlassGeometry, GeometryCache, Matrix4)> shapes,
+  ) {
+    if (!attached) return;
+    final shader = renderShader;
+    final geometry = geometryImage;
+    if (shader == null || geometry == null || _geometryLocalBounds.isEmpty) {
+      paintShapeContents(context, offset, shapes, insideGlass: true);
+      paintShapeContents(context, offset, shapes, insideGlass: false);
+      return;
+    }
+
+    final drawRect = _geometryLocalBounds.shift(offset);
+    final rawMatrix = context.canvas.getTransform();
+    final canvasMatrix = Matrix4.fromFloat64List(rawMatrix);
+    final rectInFragSpace = MatrixUtils.transformRect(canvasMatrix, drawRect);
+    final double scaleX =
+        sqrt(rawMatrix[0] * rawMatrix[0] + rawMatrix[1] * rawMatrix[1]);
+    final double scaleY =
+        sqrt(rawMatrix[4] * rawMatrix[4] + rawMatrix[5] * rawMatrix[5]);
+    final double canvasScale = ((scaleX + scaleY) * 0.5).clamp(0.1, 16.0);
+    final double scale = canvasScale / 3.0;
+
+    // Map touch highlight into canvas fragment coordinates when active.
+    final double touchX;
+    final double touchY;
+    if (_touchIntensity > 0.001) {
+      final activeBounds = MatrixUtils.transformRect(
+        resolveMatteTransform(
+            lastPaintScreenTransform ?? computePassTransform()),
+        _geometryLocalBounds,
+      );
+      touchX = rectInFragSpace.left +
+          (_touchPosition.dx - activeBounds.left) * canvasScale;
+      touchY = rectInFragSpace.top +
+          (_touchPosition.dy - activeBounds.top) * canvasScale;
+    } else {
+      touchX = 0.0;
+      touchY = 0.0;
+    }
+
+    // Slot 0-1: uSize — 1×1 transparent dummy backdrop.
+    shader.setFloat(0, 1.0);
+    shader.setFloat(1, 1.0);
+    // Slots 2-5: uGeometryOffset + uGeometrySize in Picture fragment coords.
+    shader.setFloat(2, rectInFragSpace.left);
+    shader.setFloat(3, rectInFragSpace.top);
+    shader.setFloat(4, rectInFragSpace.width);
+    shader.setFloat(5, rectInFragSpace.height);
+    // Slots 34-36: uTouchPosition + uTouchIntensity.
+    shader.setFloat(34, touchX);
+    shader.setFloat(35, touchY);
+    shader.setFloat(36, _touchIntensity.clamp(0.0, 1.0));
+
+    _writeMaterialUniforms(
+      shader,
+      dpr: canvasScale,
+      scale: scale,
+      captureOffset: Offset.zero,
+      isCapture: true,
+      hardwareBilinear: true,
+      backgroundFallbackOverride: _resolveOpacityFallbackColor(),
+      forcePassthrough: true,
+    );
+    shader
+      ..setImageSampler(
+        0,
+        _acquireOpacityDummyImage(),
+        filterQuality: FilterQuality.low,
+      )
+      ..setImageSampler(
+        1,
+        geometry,
+        filterQuality: FilterQuality.medium,
+      );
+
+    paintShapeContents(context, offset, shapes, insideGlass: true);
+
+    context.canvas.drawRect(
+      drawRect,
+      Paint()..shader = shader,
+    );
+
+    paintShapeContents(context, offset, shapes, insideGlass: false);
+  }
+
   @protected
   void paintShapeContents(
     PaintingContext context,
@@ -1311,19 +2174,19 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
 
   void _debugPaintGeometry(PaintingContext context, Offset offset) {
     if (_geometryImage case final geometryImage?) {
-      // The geometry image is in local space. Draw it at the local bounds
-      // position so it overlays the glass content at the correct on-screen
-      // location (the rendering canvas already applies the correct transform).
-      context.canvas
-        ..save()
-        ..translate(_geometryLocalBounds.left, _geometryLocalBounds.top)
-        ..scale(1 / _geometryImageDevicePixelRatio)
-        ..drawImage(
-          geometryImage,
-          Offset.zero,
-          Paint()..blendMode = BlendMode.src,
-        )
-        ..restore();
+      // The geometry image is in local space. Draw it into _geometryLocalBounds
+      // so it stays aligned with both capped and scale-followed mattes.
+      context.canvas.drawImageRect(
+        geometryImage,
+        Rect.fromLTWH(
+          0,
+          0,
+          geometryImage.width.toDouble(),
+          geometryImage.height.toDouble(),
+        ),
+        _geometryLocalBounds,
+        Paint()..blendMode = BlendMode.src,
+      );
     }
   }
 
@@ -1332,9 +2195,9 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
   /// modal sheet and button-group animations. For the small pill-shape geometry
   /// used here, synchronous GPU upload is sub-millisecond and safe.
   ///
-  /// With [capped], the matte is rasterized at [_matteDevicePixelRatio] and one
-  /// more paint is requested so it settles at full resolution once the shape
-  /// stops changing.
+  /// With [capped], the matte is rasterized at [_matteDevicePixelRatio], its
+  /// shapes are replayed rather than rasterized on their own, and one more
+  /// paint is requested so it settles once the shape stops changing.
   void _updateGeometrySync(
     List<(RenderLiquidGlassGeometry, GeometryCache, Matrix4)> geometries,
     Rect bounds, {
@@ -1347,8 +2210,15 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
       ..addAll([for (final (_, _, transform) in geometries) transform]);
 
     // Record canvas commands synchronously — pure CPU work.
-    final (picture, localBounds, imageSize) =
-        _recordGeometryPicture(geometries, bounds, matteDevicePixelRatio);
+    final separateMattes = rasterizeGeometryMattesSeparately;
+    final rasterizeShapes = !capped && separateMattes;
+    final (picture, localBounds, imageSize, replayedUnrendered) =
+        _recordGeometryPicture(
+      geometries,
+      bounds,
+      matteDevicePixelRatio,
+      rasterizeShapes: rasterizeShapes,
+    );
 
     try {
       // Synchronous GPU rasterization — no async lag.
@@ -1362,10 +2232,11 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
       _clearGeometryImage();
       _geometryImage = image;
       _geometryLocalBounds = localBounds;
-      _geometryImageDevicePixelRatio = matteDevicePixelRatio;
-      _geometryImageCapped = matteDevicePixelRatio < devicePixelRatio;
+      _matteBuiltBounds = localBounds;
+      _geometryImageUnsettled = matteDevicePixelRatio < devicePixelRatio ||
+          (capped && separateMattes && replayedUnrendered);
       // No markNeedsPaint() needed — we are already inside paint().
-      if (_geometryImageCapped) _scheduleGeometrySettle();
+      if (_geometryImageUnsettled) _scheduleGeometrySettle();
     } finally {
       picture.dispose();
     }
@@ -1387,27 +2258,30 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
   double _matteDevicePixelRatio(Size logicalSize, {required bool capped}) {
     final dpr = devicePixelRatio;
     if (!capped) return dpr;
+    final budget = animatingMattePixelBudget;
     final pixels = logicalSize.width * logicalSize.height * dpr * dpr;
-    if (pixels <= _kAnimatingMattePixelBudget) return dpr;
-    return dpr * sqrt(_kAnimatingMattePixelBudget / pixels);
+    if (pixels <= budget) return dpr;
+    return dpr * sqrt(budget / pixels);
   }
 
   /// Requests one more paint after a capped rebuild. Nothing repaints a
   /// surface once its animation stops, so without this it would rest on the
-  /// last capped matte.
+  /// last animation matte.
   void _scheduleGeometrySettle() {
     if (_settleGeometryScheduled) return;
     _settleGeometryScheduled = true;
     SchedulerBinding.instance.addPostFrameCallback((_) {
       _settleGeometryScheduled = false;
-      if (attached && _geometryImageCapped) markNeedsPaint();
+      if (attached && _geometryImageUnsettled) markNeedsPaint();
     });
   }
 
   @override
   @mustCallSuper
   void dispose() {
+    _detachOpacityListeners();
     _clearGeometryImage();
+    _releaseOpacityDummyImage();
     // Break reference chains to prevent stale GPU resource retention during
     // isolate shutdown. The render shader holds a DlRuntimeEffectColorSource
     // that retains Vulkan textures — nulling _settings ensures no closure
@@ -1418,6 +2292,8 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
     paintScreenTransformHint = null;
     lastPaintScreenTransform = null;
     lastPaintPassRect = null;
+    lastPaintInOpacityPass = false;
+    _paintedOpacityTranslucent = false;
     super.dispose();
   }
 
@@ -1427,9 +2303,14 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
   bool needsGeometryUpdate = true;
 
   /// Records all geometry drawing commands into a [ui.Picture] synchronously.
-  /// Returns the picture, the LOCAL-SPACE bounding rect, and the physical
-  /// pixel size needed for rasterization at [matteDevicePixelRatio]. The
+  /// Returns the picture, the LOCAL-SPACE bounding rect, the physical pixel
+  /// size needed for rasterization at [matteDevicePixelRatio], and whether any
+  /// finite [UnrenderedGeometryCache] was replayed via `drawPicture`. The
   /// caller is responsible for disposing the picture after rasterization.
+  ///
+  /// With [rasterizeShapes], a shape whose matte is still a picture is
+  /// rasterized on its own and drawn as an image instead of being replayed
+  /// (see [rasterizeGeometryMattesSeparately]).
   ///
   /// ## Local-space rasterization (A3)
   ///
@@ -1443,11 +2324,12 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
   ///   frame async lag, no correction needed.
   /// - Geometry rebuilds are only needed when the LOCAL shape changes
   ///   (layout/style), not for every position or jelly-scale animation frame.
-  (ui.Picture, Rect, Size) _recordGeometryPicture(
+  (ui.Picture, Rect, Size, bool) _recordGeometryPicture(
     List<(RenderLiquidGlassGeometry, GeometryCache, Matrix4)> geometries,
     Rect bounds,
-    double matteDevicePixelRatio,
-  ) {
+    double matteDevicePixelRatio, {
+    required bool rasterizeShapes,
+  }) {
     // Work in local coordinate space — no matteTransform applied.
     // Inflate by 2 logical pixels (= 2×DPR physical pixels after snapToPixels
     // aligns to the pixel grid) to ensure the anti-aliased SDF edge is fully
@@ -1458,6 +2340,7 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
 
     final recorder = ui.PictureRecorder();
     final canvas = Canvas(recorder);
+    var replayedUnrendered = false;
 
     for (final (_, geometry, transform) in geometries) {
       canvas
@@ -1476,7 +2359,32 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
 
       switch (geometry) {
         case UnrenderedGeometryCache(matte: final picture):
-          canvas.drawPicture(picture);
+          final matteBounds = geometry.matteBounds;
+          if (rasterizeShapes && matteBounds.isFinite) {
+            // The recorded picture keeps the image alive, so this handle can
+            // go straight away. Fall back to replaying the picture if
+            // synchronous rasterization fails transiently (matching
+            // UnrenderedGeometryCache.render).
+            ui.Image? image;
+            try {
+              image = picture.toImageSync(
+                max(1, matteBounds.width.ceil()),
+                max(1, matteBounds.height.ceil()),
+              );
+              canvas.drawImage(
+                image,
+                Offset.zero,
+                Paint()..filterQuality = FilterQuality.medium,
+              );
+            } catch (_) {
+              canvas.drawPicture(picture);
+            } finally {
+              image?.dispose();
+            }
+          } else {
+            if (matteBounds.isFinite) replayedUnrendered = true;
+            canvas.drawPicture(picture);
+          }
         case RenderedGeometryCache(matte: final image):
           // The geometry-local transform above can scale this matte (shapes
           // under a Transform/LiquidStretch inside a shared layer). Paint()
@@ -1493,7 +2401,7 @@ abstract class LiquidGlassRenderObject extends RenderProxyBox {
       canvas.restore();
     }
 
-    return (recorder.endRecording(), localBounds, size);
+    return (recorder.endRecording(), localBounds, size, replayedUnrendered);
   }
 }
 

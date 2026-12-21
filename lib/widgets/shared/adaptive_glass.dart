@@ -6,6 +6,7 @@ import '../../constants/glass_defaults.dart';
 import '../../src/renderer/glass_frost_budget.dart';
 import '../../src/renderer/glass_backdrop_group.dart';
 import '../../src/renderer/liquid_glass_renderer.dart';
+import '../../src/widgets/shared/oval_clip_policy.dart';
 import '../../theme/glass_theme.dart';
 import '../../theme/glass_theme_helpers.dart';
 import 'package:flutter/foundation.dart'
@@ -149,6 +150,31 @@ class AdaptiveGlass extends StatelessWidget {
       glowIntensity: glowIntensity,
       isInteractive: isInteractive,
       platformViewBackdrop: platformViewBackdrop,
+      child: child,
+    );
+  }
+
+  /// Static helper that registers a smooth boolean cutout inside an enclosing
+  /// [AdaptiveLiquidGlassLayer] / [LiquidGlassBlendGroup].
+  ///
+  /// On Impeller with [GlassQuality.premium], [shape] is smoothly subtracted
+  /// from the group's positive glass shapes in the SDF geometry pass
+  /// (`smoothMax(dPos, -dCut, blend)`), giving the carved edge full Snell's-law
+  /// refraction, chromatic dispersion, and specular Fresnel highlights.
+  ///
+  /// On non-Impeller backends (Skia/Web), non-premium tiers, or outside a
+  /// [LiquidGlassBlendGroup], this renders [child] directly without painting a
+  /// glass surface.
+  static Widget cutout({
+    required LiquidShape shape,
+    Widget child = const SizedBox.shrink(),
+    GlassQuality quality = GlassQuality.premium,
+    Key? key,
+  }) {
+    return _AdaptiveGlassCutout(
+      key: key,
+      shape: shape,
+      quality: quality,
       child: child,
     );
   }
@@ -546,7 +572,24 @@ class AdaptiveGlass extends StatelessWidget {
     }
 
     final shadows = baseSettings.effectiveShadow;
-    final borderRadius = _borderRadiusFromShape(shape);
+    final Decoration shadowDecoration;
+    if (useWebOvalClip && shape is LiquidOval) {
+      shadowDecoration = ShapeDecoration(
+        shape: const OvalBorder(),
+        shadows: shadows,
+      );
+    } else {
+      final borderRadius = _borderRadiusFromShape(shape);
+      shadowDecoration = borderRadius != null
+          ? BoxDecoration(
+              borderRadius: borderRadius,
+              boxShadow: shadows,
+            )
+          : ShapeDecoration(
+              shape: shape,
+              shadows: shadows,
+            );
+    }
 
     return Stack(
       fit: StackFit.passthrough,
@@ -565,10 +608,7 @@ class AdaptiveGlass extends StatelessWidget {
                 clipBehavior: Clip.antiAlias,
                 clipper: _InverseShapeClipper(shape),
                 child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    borderRadius: borderRadius,
-                    boxShadow: shadows,
-                  ),
+                  decoration: shadowDecoration,
                 ),
               ),
             ),
@@ -655,8 +695,8 @@ class _InverseShapeClipper extends CustomClipper<Path> {
     final shapePath = shape.getOuterPath(rect);
 
     // Create an outer rect that encompasses the entire shadow blur radius
-    // 50px is plenty for our 12px max blur radius.
-    final outerRect = rect.inflate(50.0);
+    // (including wide 16pt-sigma popover shadows with 8pt offset).
+    final outerRect = rect.inflate(72.0);
 
     // Subtract the shape from the outer bounds, leaving a hole in the middle.
     // Uses the winding rule (evenOdd) to avoid buggy CPU boolean path operations on Impeller.
@@ -757,7 +797,8 @@ class _VibrancyFill extends StatelessWidget {
         // 3. Specular rim — reuses _FrostedFallback's painter unchanged.
         //    Suppressed for flat-edge shapes (app bars / bottom bars) as in
         //    _FrostedFallback, where the rim reads as a Material divider.
-        if (!_FrostedFallback._isFlatEdge(shape))
+        if (!_FrostedFallback._isFlatEdge(shape) &&
+            settings.effectiveLightIntensity > 0)
           Positioned.fill(
             child: IgnorePointer(
               child: _ShapeClip(
@@ -1063,7 +1104,7 @@ class _FrostedFallback extends StatelessWidget {
         //
         // Suppressed for flat-edge shapes (borderRadius: 0) like app bars,
         // where the rim looks like a Material divider rather than a glass edge.
-        if (!_isFlatEdge(shape))
+        if (!_isFlatEdge(shape) && settings.effectiveLightIntensity > 0)
           Positioned.fill(
             child: IgnorePointer(
               child: _ShapeClip(
@@ -1165,11 +1206,24 @@ class _SpecularRimPainter extends CustomPainter {
     // Draw strokes along deflated paths so the stroke outer edge coincides
     // with the shape boundary and stays strictly inside bounds. This eliminates
     // coincident-edge anti-aliasing conflict with _ShapeClip during scaling/transforms.
-    final path1 = shape.getOuterPath(
-      bounds.width > w1 * 2 && bounds.height > w1 * 2
-          ? bounds.deflate(w1 / 2)
-          : bounds,
-    );
+    Path insetPath(double strokeWidth) {
+      final inset = strokeWidth / 2;
+      if (bounds.width <= strokeWidth * 2 || bounds.height <= strokeWidth * 2) {
+        return shape.getOuterPath(bounds);
+      }
+      final deflated = bounds.deflate(inset);
+      if (shape case final LiquidArrowedRoundedSuperellipse arrowed) {
+        return arrowed
+            .copyWith(
+              borderRadius: math.max(0.0, arrowed.borderRadius - inset),
+              arrowCenter: arrowed.arrowCenter - inset,
+            )
+            .getOuterPath(deflated);
+      }
+      return shape.getOuterPath(deflated);
+    }
+
+    final path1 = insetPath(w1);
     canvas.drawPath(
       path1,
       Paint()
@@ -1180,11 +1234,7 @@ class _SpecularRimPainter extends CustomPainter {
         ..strokeWidth = w1,
     );
 
-    final path2 = shape.getOuterPath(
-      bounds.width > w2 * 2 && bounds.height > w2 * 2
-          ? bounds.deflate(w2 / 2)
-          : bounds,
-    );
+    final path2 = insetPath(w2);
     canvas.drawPath(
       path2,
       Paint()
@@ -1217,11 +1267,16 @@ class _SpecularRimPainter extends CustomPainter {
 /// `_FrostedFallback` surfaces when stacked over a PlatformView (e.g.
 /// `mapbox_maps_flutter`'s `MapWidget`, `video_player` on iOS).
 ///
-/// When [platformViewBackdrop] is true, any shape that can be expressed
+/// When [platformViewBackdrop] is true off-web, any shape that can be expressed
 /// as a [BorderRadius] (including [LiquidOval] → `circular(9999)` and
-/// [LiquidRoundedRectangle]) is also routed through [ClipRRect] so the
-/// clip is forwarded and the frost is bounded to the shape on PlatformViews.
-/// Off a PlatformView, [LiquidOval] retains an exact [ClipPath] ellipse.
+/// [LiquidRoundedRectangle]) is routed through [ClipRRect] so the clip is
+/// forwarded and the frost is bounded to the shape on iOS PlatformViews.
+///
+/// On Web (`kIsWeb`), [LiquidOval] always routes through [ClipOval] so
+/// CanvasKit uses its native oval clip rather than the `circular(9999)` radius
+/// workaround (which only applies to iOS PlatformViews and breaks CanvasKit
+/// path clipping). Off-web and off a PlatformView, [LiquidOval] retains an
+/// exact [ClipPath] ellipse.
 class _ShapeClip extends StatelessWidget {
   const _ShapeClip({
     required this.shape,
@@ -1241,13 +1296,22 @@ class _ShapeClip extends StatelessWidget {
   /// [BackdropFilter] unclipped, so the frost leaks a rectangular halo around
   /// the (visually round) surface. A ClipRRect with a full radius renders the
   /// same circle/stadium but IS forwarded, bounding the frost to the shape.
-  /// Off a PlatformView the ClipPath path is exact (a true ellipse), so the swap
-  /// is gated on this flag.
+  /// On Web (`kIsWeb`), [LiquidOval] uses [ClipOval] directly because #177551
+  /// does not apply and CanvasKit rejects oversized `circular(9999)` radii.
+  /// Off-web and off a PlatformView, the ClipPath path is exact (a true
+  /// ellipse), so the swap is gated on this flag.
   final bool platformViewBackdrop;
 
   @override
   Widget build(BuildContext context) {
     final shape = this.shape;
+
+    // On Web (CanvasKit), clip LiquidOval with ClipOval directly — Flutter PR
+    // #177551 is iOS-only and CanvasKit breaks on oversized `circular(9999)`
+    // ClipRRect radii.
+    if (useWebOvalClip && shape is LiquidOval) {
+      return ClipOval(child: child);
+    }
 
     // Over a PlatformView, ClipRSuperellipse is NOT forwarded to the
     // PlatformView mutator stack (Flutter PR #177551 only forwards ClipRRect).
@@ -1312,4 +1376,30 @@ LiquidGlassSettings _withoutNativeMaterial(LiquidGlassSettings settings) {
         (settings.ambientStrength + settings.bodyShade.clamp(0.0, 1.0))
             .clamp(0.0, 1.0),
   );
+}
+
+class _AdaptiveGlassCutout extends StatelessWidget {
+  const _AdaptiveGlassCutout({
+    required this.shape,
+    required this.quality,
+    required this.child,
+    super.key,
+  });
+
+  final LiquidShape shape;
+  final GlassQuality quality;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final canUsePremiumShader = !kIsWeb &&
+        quality == GlassQuality.premium &&
+        AdaptiveGlass._canUseImpeller;
+    if (!canUsePremiumShader) return child;
+    if (LiquidGlassBlendGroup.maybeOf(context) == null) return child;
+    return LiquidGlass.cutout(
+      shape: shape,
+      child: child,
+    );
+  }
 }

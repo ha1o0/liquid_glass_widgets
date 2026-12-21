@@ -1667,11 +1667,16 @@ void main() {
         )
         .opacity;
 
-    Future<void> present(WidgetTester tester, GlassMorphAnchor anchor) async {
+    Future<void> present(
+      WidgetTester tester,
+      GlassMorphAnchor anchor, {
+      bool followsFingerSideways = true,
+    }) async {
       GlassModalSheet.show<void>(
         context: tester.element(find.byType(Align)),
         builder: (_) => const Text('Sheet body'),
         morphFrom: anchor,
+        morphFollowsFingerSideways: followsFingerSideways,
       );
     }
 
@@ -1707,6 +1712,63 @@ void main() {
       await tester.tapAt(const Offset(200, 60));
       await tester.pumpAndSettle();
       expect(triggerOpacity(tester), 1.0);
+    });
+
+    testWidgets(
+        'propagates GlassMaterializeScope(0.0) while presented and composes '
+        'with an enclosing scope', (tester) async {
+      late GlassMorphAnchor anchor;
+      GlassMaterializeScope? seen;
+
+      await tester.pumpWidget(
+        _app(
+          Align(
+            alignment: Alignment.bottomCenter,
+            child: GlassMaterializeScope(
+              glassProgress: 0.6,
+              contentOpacity: 0.5,
+              contentSigma: 3.0,
+              child: GlassMorphTrigger(
+                builder: (context, a) {
+                  anchor = a;
+                  return Builder(
+                    key: triggerKey,
+                    builder: (innerContext) {
+                      seen = GlassMaterializeScope.maybeOf(innerContext);
+                      return const SizedBox(width: 56, height: 56);
+                    },
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(seen, isNotNull);
+      expect(seen!.glassProgress, closeTo(0.6, 1e-6));
+      expect(seen!.contentOpacity, closeTo(0.5, 1e-6));
+      expect(seen!.contentSigma, closeTo(3.0, 1e-6));
+
+      await present(tester, anchor);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
+
+      expect(seen!.glassProgress, 0.0);
+      expect(seen!.contentOpacity, 0.0);
+      expect(seen!.contentSigma, closeTo(3.0, 1e-6));
+
+      await tester.pumpAndSettle();
+      expect(seen!.glassProgress, 0.0);
+      expect(seen!.contentOpacity, 0.0);
+
+      await tester.tapAt(const Offset(200, 60));
+      await tester.pumpAndSettle();
+
+      expect(seen!.glassProgress, closeTo(0.6, 1e-6));
+      expect(seen!.contentOpacity, closeTo(0.5, 1e-6));
+      expect(seen!.contentSigma, closeTo(3.0, 1e-6));
     });
 
     testWidgets('keeps bouncing after the presented route is gone',
@@ -2030,6 +2092,41 @@ void main() {
       );
       expect(tester.getRect(body).center.dx, closeTo(resting.center.dx, 0.5));
       expect(tester.getRect(body).width, closeTo(resting.width, 0.5));
+    });
+
+    testWidgets(
+        'morphFollowsFingerSideways: false keeps the swipe on the vertical axis',
+        (tester) async {
+      final anchor = await pumpTrigger(tester);
+      await present(tester, anchor, followsFingerSideways: false);
+      await tester.pumpAndSettle();
+
+      final body = find.text('Sheet body');
+      final resting = tester.getRect(body);
+
+      // Below the detent, short of the dismiss threshold, then far across.
+      final drag = await tester.startGesture(const Offset(200, 420));
+      await drag.moveBy(const Offset(0, 60));
+      await tester.pump();
+      final falling = tester.getRect(body);
+      expect(
+        falling.width,
+        lessThan(resting.width),
+        reason: 'the downward travel still shrinks it',
+      );
+
+      await drag.moveBy(const Offset(200, 0));
+      await tester.pump(const Duration(milliseconds: 150));
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(
+        tester.getRect(body).center.dx,
+        closeTo(falling.center.dx, 0.5),
+        reason: 'the card stays in its column',
+      );
+
+      await drag.up();
+      await tester.pumpAndSettle();
+      expect(tester.getRect(body).center.dx, closeTo(resting.center.dx, 0.5));
     });
 
     testWidgets('the swipe declares its scale to the premium renderer',

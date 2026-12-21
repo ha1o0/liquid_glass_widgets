@@ -35,6 +35,12 @@ import 'package:liquid_glass_widgets_example/demos/tab_bar_menu_demo.dart'
     show TabBarMenuDemoPage;
 import 'package:liquid_glass_widgets_example/demos/lists_pickers_and_nav_demo.dart'
     show ListsPickersAndNavDemoPage;
+import 'package:liquid_glass_widgets_example/demos/alabaster_dunes_demo.dart'
+    show AlabasterDunesDemo;
+import 'package:liquid_glass_widgets_example/demos/timetable_liquid_merge_demo.dart'
+    show TimetableLiquidMergeDemo;
+import 'package:liquid_glass_widgets_example/wanderlust/wanderlust_demo.dart'
+    show WanderlustDemo;
 import 'package:liquid_glass_widgets_example/pages/containers_page.dart';
 import 'package:liquid_glass_widgets_example/pages/feedback_page.dart';
 import 'package:liquid_glass_widgets_example/pages/input_page.dart';
@@ -672,6 +678,32 @@ class _DemosTab extends StatelessWidget {
 
                   // Large featured cards
                   _LargeDemoCard(
+                    title: 'Wanderlust',
+                    subtitle:
+                        'Flagship luxury travel app · full-bleed hero pager, light & dark modes, filter sheet, booking calendar & Concierge',
+                    icon: CupertinoIcons.compass_fill,
+                    gradient: const [
+                      Color(0xFF0A1929),
+                      Color(0xFF1D4E89),
+                    ],
+                    destination: const WanderlustDemo(),
+                  ),
+                  SizedBox(height: 14),
+
+                  _LargeDemoCard(
+                    title: 'Alabaster Dunes',
+                    subtitle:
+                        'Keynote crystal glass · touch droplet metaball merge, draggable compose fusion, pill scrub & live sunlight arc',
+                    icon: CupertinoIcons.sparkles,
+                    gradient: const [
+                      Color(0xFF4B5563),
+                      Color(0xFF1F242D),
+                    ],
+                    destination: const AlabasterDunesDemo(),
+                  ),
+                  SizedBox(height: 14),
+
+                  _LargeDemoCard(
                     title: 'Apple Mail',
                     subtitle:
                         'iOS 27 glass demo · pinned nav, gel morph & compose · compare iOS 26 in Inbox ··· menu',
@@ -681,6 +713,19 @@ class _DemosTab extends StatelessWidget {
                       Color(0xFF007AFF),
                     ],
                     destination: const AppleMailHomeScreen(),
+                  ),
+                  SizedBox(height: 14),
+
+                  _LargeDemoCard(
+                    title: 'Liquid Timetable',
+                    subtitle:
+                        'GPU SDF scroll-merge (AdaptiveGlass.cutout), progressive blur bar, swipe actions & morph sheet',
+                    icon: CupertinoIcons.calendar_today,
+                    gradient: const [
+                      Color(0xFF1F2B6C),
+                      Color(0xFFF0544F),
+                    ],
+                    destination: const TimetableLiquidMergeDemo(),
                   ),
                   SizedBox(height: 14),
 

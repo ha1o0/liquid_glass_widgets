@@ -39,6 +39,8 @@ class _SheetLayout extends StatelessWidget {
   final Widget child;
   final bool showDragIndicator;
   final Color? dragIndicatorColor;
+  final String? dragIndicatorSemanticLabel;
+  final String? dragIndicatorSemanticHint;
   final double dragIndicatorWidth;
   final double dragIndicatorHeight;
   final double dragIndicatorTopPadding;
@@ -95,6 +97,8 @@ class _SheetLayout extends StatelessWidget {
     required this.child,
     required this.showDragIndicator,
     this.dragIndicatorColor,
+    this.dragIndicatorSemanticLabel,
+    this.dragIndicatorSemanticHint,
     required this.dragIndicatorWidth,
     required this.dragIndicatorHeight,
     required this.dragIndicatorTopPadding,
@@ -122,6 +126,8 @@ class _SheetLayout extends StatelessWidget {
       indicatorHeight: dragIndicatorHeight,
       topPadding: dragIndicatorTopPadding,
       color: dragIndicatorColor,
+      semanticLabel: dragIndicatorSemanticLabel,
+      semanticHint: dragIndicatorSemanticHint,
       onDismiss: onDismiss,
     );
 
@@ -238,6 +244,120 @@ class _SheetLayout extends StatelessWidget {
               topRadius: currentTopRadius,
               bottomRadius: currentBottomRadius,
             );
+            final borderRadius = shape.toBorderRadius();
+            final solidFillColor =
+                effectiveExpandedColor.withValues(alpha: colorOpacity);
+            final bool useSolidFastPath = solidSurface &&
+                !inMorph &&
+                morphContentOpacity >= 0.999 &&
+                solidFillColor.a >= 0.999;
+
+            if (useSolidFastPath) {
+              // Fast path for resting solid sheets (#662): bypass AdaptiveGlass
+              // (_FrostedFallback / LightweightLiquidGlass / LiquidGlassLayer),
+              // _InverseShapeClipper ClipPath, GlassGlow, and
+              // GlassControlledOpacity completely. Renders an opaque fill,
+              // optional light-mode drop shadow behind the fill (zero
+              // saveLayer / ClipPath), and a single contour clip directly
+              // around the content. contentZoneKey (GlobalKey) preserves
+              // element & scroll state seamlessly across glass <-> solid and
+              // morph -> settled handoffs.
+              final isDark =
+                  GlassTheme.brightnessOf(context) == Brightness.dark;
+              final solidShadows = (isDark || borderRadius == BorderRadius.zero)
+                  ? const <BoxShadow>[]
+                  : surfaceSettings.effectiveShadow;
+
+              final Widget solidInner = Stack(
+                children: [
+                  Positioned.fill(
+                    child: DecoratedBox(
+                      key: const Key('glass_modal_sheet_fill'),
+                      decoration: BoxDecoration(
+                        color: effectiveExpandedColor.withValues(
+                          alpha: colorOpacity,
+                        ),
+                      ),
+                    ),
+                  ),
+                  Positioned.fill(
+                    child: InheritedLiquidGlass(
+                      settings: childSettings,
+                      quality: effectiveQuality,
+                      hasExplicitSettings: maintainContentGlass &&
+                          expandProgressValue > 0.9 &&
+                          fullStateContentSettings != null,
+                      child: GlassIsolationScope(
+                        isolated: true,
+                        defaultQuality: effectiveQuality,
+                        child: SizedBox.expand(
+                          child: child!,
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (showDragIndicator)
+                    Positioned(
+                      top: 0,
+                      left: 0,
+                      right: 0,
+                      height: _kHandleZoneHeight,
+                      child: handleZone,
+                    ),
+                ],
+              );
+
+              final Widget clippedSolid;
+              if (borderRadius == BorderRadius.zero) {
+                clippedSolid = ClipRect(child: solidInner);
+              } else if (platformViewBackdrop) {
+                clippedSolid = ClipRRect(
+                  borderRadius: borderRadius,
+                  clipBehavior: Clip.antiAlias,
+                  child: solidInner,
+                );
+              } else {
+                clippedSolid = ClipRSuperellipse(
+                  borderRadius: borderRadius,
+                  clipBehavior: Clip.antiAlias,
+                  child: solidInner,
+                );
+              }
+
+              final Widget solidSurfaceWidget = solidShadows.isEmpty
+                  ? clippedSolid
+                  : DecoratedBox(
+                      key: const Key('glass_modal_sheet_solid_shadow'),
+                      decoration: BoxDecoration(
+                        borderRadius: borderRadius,
+                        boxShadow: solidShadows,
+                      ),
+                      child: clippedSolid,
+                    );
+
+              return GlassModalSheetStateProvider(
+                info: SheetStateInfo(
+                  state: currentStateNotifier.value,
+                  progress: expandProgressValue,
+                  isExpanded: expandProgressValue > 0.9,
+                  submergedBottom: contentFit != null || effectiveBottom >= 0
+                      ? 0.0
+                      : -effectiveBottom,
+                ),
+                child: LiquidStretch(
+                  interactionScale: interactionScale,
+                  stretch: interactionStretch,
+                  resistance: resistance,
+                  hitTestBehavior: HitTestBehavior.translucent,
+                  suppressInteractionOnChildren: suppressInteractionOnChildren,
+                  axis: Axis.vertical,
+                  allowPositive: false,
+                  allowNegative: true,
+                  anchorStretch: false,
+                  child: solidSurfaceWidget,
+                ),
+              );
+            }
 
             final Widget sheetSurfaceContent = Stack(
               children: [
@@ -432,6 +552,8 @@ class _SheetLayout extends StatelessWidget {
     if (solidSurface) {
       keyed = InheritedGlassSurfaceStyle(
         surfaceStyle: GlassSurfaceStyle.solid,
+        solidColor:
+            effectiveExpandedColor.a > 0 ? effectiveExpandedColor : null,
         child: keyed,
       );
     }
@@ -473,6 +595,8 @@ class _SheetHandleZone extends StatelessWidget {
     required this.indicatorHeight,
     required this.topPadding,
     this.color,
+    this.semanticLabel,
+    this.semanticHint,
     this.onDismiss,
   });
 
@@ -480,6 +604,8 @@ class _SheetHandleZone extends StatelessWidget {
   final double indicatorHeight;
   final double topPadding;
   final Color? color;
+  final String? semanticLabel;
+  final String? semanticHint;
   final VoidCallback? onDismiss;
 
   @override
@@ -497,6 +623,8 @@ class _SheetHandleZone extends StatelessWidget {
             width: indicatorWidth,
             height: indicatorHeight,
             color: color,
+            semanticLabel: semanticLabel,
+            semanticHint: semanticHint,
             onDismiss: onDismiss,
           ),
           const SizedBox(height: 8),
@@ -512,6 +640,8 @@ class _GlassDragIndicator extends StatelessWidget {
     required this.width,
     required this.height,
     this.color,
+    this.semanticLabel,
+    this.semanticHint,
     this.onDismiss,
   });
 
@@ -519,6 +649,8 @@ class _GlassDragIndicator extends StatelessWidget {
   final double width;
   final double height;
   final Color? color;
+  final String? semanticLabel;
+  final String? semanticHint;
   final VoidCallback? onDismiss;
 
   @override
@@ -529,8 +661,8 @@ class _GlassDragIndicator extends StatelessWidget {
         isDark ? const Color(0x59FFFFFF) : const Color(0x33000000);
 
     return Semantics(
-      label: 'Drag handle',
-      hint: 'Swipe down to dismiss',
+      label: semanticLabel ?? 'Drag handle',
+      hint: semanticHint ?? 'Swipe down to dismiss',
       onTap: onDismiss ?? () => Navigator.maybePop(context),
       child: Container(
         width: width,
@@ -1045,6 +1177,12 @@ class GlassModalSheetScaffold extends StatelessWidget {
   /// Custom color for the drag handle.
   final Color? dragIndicatorColor;
 
+  /// See [GlassModalSheet.dragIndicatorSemanticLabel].
+  final String? dragIndicatorSemanticLabel;
+
+  /// See [GlassModalSheet.dragIndicatorSemanticHint].
+  final String? dragIndicatorSemanticHint;
+
   /// Width of the drag handle pill in logical pixels. Defaults to 36
   /// (iOS native). Bump higher (e.g. 64) for sheets where the handle
   /// reads as the primary affordance and the thinner default feels
@@ -1080,6 +1218,9 @@ class GlassModalSheetScaffold extends StatelessWidget {
   /// Whether the sheet can be swiped down to dismiss. When false the sheet
   /// rubber-bands at its lowest detent instead. Forwarded to the sheet.
   final bool dismissible;
+
+  /// Forwarded to the sheet; see [GlassModalSheet.canDismiss].
+  final bool Function()? canDismiss;
 
   /// Whether a tap on [body] outside the sheet dismisses it, as a modal
   /// barrier's would. Applies only in [GlassSheetMode.dismissible]; the swipe
@@ -1145,6 +1286,8 @@ class GlassModalSheetScaffold extends StatelessWidget {
     this.fillTransition = GlassFillTransition.gradual,
     this.showDragIndicator = true,
     this.dragIndicatorColor,
+    this.dragIndicatorSemanticLabel,
+    this.dragIndicatorSemanticHint,
     this.dragIndicatorWidth = 36,
     this.dragIndicatorHeight = 5,
     this.dragIndicatorTopPadding = 5,
@@ -1158,6 +1301,7 @@ class GlassModalSheetScaffold extends StatelessWidget {
     this.fullStateContentSettings,
     this.detents = const {GlassSheetDetent.medium, GlassSheetDetent.large},
     this.dismissible = true,
+    this.canDismiss,
     this.barrierDismissible = true,
     this.peekHorizontalMargin,
     this.peekBottomMargin,
@@ -1229,6 +1373,8 @@ class GlassModalSheetScaffold extends StatelessWidget {
           fillTransition: fillTransition,
           showDragIndicator: showDragIndicator,
           dragIndicatorColor: dragIndicatorColor,
+          dragIndicatorSemanticLabel: dragIndicatorSemanticLabel,
+          dragIndicatorSemanticHint: dragIndicatorSemanticHint,
           dragIndicatorWidth: dragIndicatorWidth,
           dragIndicatorHeight: dragIndicatorHeight,
           dragIndicatorTopPadding: dragIndicatorTopPadding,
@@ -1242,6 +1388,7 @@ class GlassModalSheetScaffold extends StatelessWidget {
           fullStateContentSettings: fullStateContentSettings,
           detents: detents,
           dismissible: dismissible,
+          canDismiss: canDismiss,
           peekHorizontalMargin: peekHorizontalMargin,
           peekBottomMargin: peekBottomMargin,
           peekWidth: peekWidth,

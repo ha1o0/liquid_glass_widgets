@@ -45,15 +45,29 @@ in your discussion post. Thank you 🙏
 
 ## Persisting Settled Quality Across Cold Starts
 
-Within a single app process, `GlassAdaptiveScope` caches the settled quality automatically. Across cold starts, use `onQualityChanged` + `initialQuality` with `SharedPreferences` (or your preferred storage) to skip the 3-second warm-up window on repeat launches:
+Within a single app process, `GlassAdaptiveScope` caches the settled quality automatically. Across cold starts, you can restore a saved tier with `initialQuality` to skip Phase 2 warm-up on repeat launches.
+
+Because `initialQuality` skips warm-up, **do not persist it indefinitely without an expiry** — otherwise a single disturbed launch (thermal throttling, background work, or first-launch shader compilation) would stay locked on every later launch. Store a timestamp and app version alongside the verdict, and persist from `onDiagnostic` (skipping `restoredFromCache` so cold-start restores do not refresh the timestamp and defeat the TTL; `warmupComplete` also refreshes fast devices that stay at `premium`):
 
 ```dart
+const kQualityTtl = Duration(days: 7);
+const kAppVersion = '1.0.0'; // read from package_info_plus or --dart-define
+
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
   final prefs = await SharedPreferences.getInstance();
   final saved = prefs.getString('glass_quality');
-  final initial = saved != null ? GlassQuality.values.byName(saved) : null;
+  final savedAtMs = prefs.getInt('glass_quality_saved_at');
+  final savedVersion = prefs.getString('glass_quality_version');
+  final nowMs = DateTime.now().millisecondsSinceEpoch;
+  final ageMs = savedAtMs == null ? null : nowMs - savedAtMs;
+  final isFresh = saved != null &&
+      savedVersion == kAppVersion &&
+      ageMs != null &&
+      ageMs >= 0 &&
+      ageMs < kQualityTtl.inMilliseconds;
+  final initial = isFresh ? GlassQuality.values.asNameMap()[saved] : null;
 
   await LiquidGlassWidgets.initialize();
 
@@ -63,11 +77,48 @@ void main() async {
     adaptiveConfig: GlassAdaptiveScopeConfig(
       initialQuality: initial,
       allowStepUp: true,
-      onQualityChanged: (_, to) => prefs.setString('glass_quality', to.name),
+      onDiagnostic: (d) {
+        if (d.reason == GlassQualityChangeReason.restoredFromCache) return;
+        prefs.setString('glass_quality', d.to.name);
+        prefs.setInt(
+          'glass_quality_saved_at',
+          DateTime.now().millisecondsSinceEpoch,
+        );
+        prefs.setString('glass_quality_version', kAppVersion);
+      },
     ),
   ));
 }
 ```
+
+## High-Refresh-Rate Displays (90 / 120 / 144 Hz)
+
+`GlassAdaptiveScope` automatically scales its Phase 2 warm-up and Phase 3 monitoring frame windows in proportion to the display's refresh rate (`View.maybeOf(context)?.display.refreshRate`), keeping evaluation durations wall-clock consistent so short frame bursts on 120 Hz ProMotion or 144 Hz Android panels do not trigger premature demotion.
+
+By default, timing thresholds remain anchored to the `60 Hz` budget (`16.67 ms`) so existing apps keep identical calibration behavior. To enforce strict native refresh-rate budgets (for example targeting `8.33 ms` at `120 Hz` with additive warm-up headroom), opt in via `adaptToDisplayRefreshRate: true` on `GlassAdaptiveScope` or `GlassAdaptiveScopeConfig`:
+
+```dart
+LiquidGlassWidgets.wrap(
+  child: const MyApp(),
+  adaptiveQuality: true,
+  adaptiveConfig: const GlassAdaptiveScopeConfig(
+    adaptToDisplayRefreshRate: true,
+  ),
+)
+```
+
+If you use `GlassPerformanceMonitor` directly outside `GlassAdaptiveScope`, call `GlassPerformanceMonitor.configureForRefreshRate(refreshRate)` to align its frame-budget thresholds with the active display.
+
+---
+
+## Scroll Edges and App Bar Degradation at `minimal`
+
+When `GlassAdaptiveScope` steps down to `GlassQuality.minimal` on constrained or thermally throttled devices:
+
+- `GlassScrollEdgeEffect(style: GlassScrollEdgeStyle.blur)` (and `GlassScaffold(edgeStyle: GlassScrollEdgeStyle.blur)`) automatically degrades to `GlassScrollEdgeStyle.soft`, removing `ProgressiveBlur` shader and `BackdropFilter` work during scroll without remounting the scroll body.
+- `GlassAppBar(surfaceStyle: GlassAppBarSurfaceStyle.automatic)` inside `GlassScaffold` automatically yields to the scaffold's lightweight `.soft` top fade (when top edge fading is enabled). Standalone `GlassAppBar` instances and explicit `GlassAppBarSurfaceStyle.fullBlur` bars skip their scroll-under `BackdropFilter` and paint a legible translucent tint + hairline (respecting `GlassAdaptiveScope.minimalOpacity` when set).
+
+---
 
 ## Pausing Measurement During Heavy App Work
 

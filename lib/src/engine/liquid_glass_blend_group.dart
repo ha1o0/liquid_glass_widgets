@@ -14,6 +14,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import '../renderer/fragment_shader_extensions.dart';
 import 'glass_face_optics.dart';
+import 'internal/cutout_sdf_contour.dart';
 import 'internal/transform_tracking_repaint_boundary_mixin.dart';
 import 'liquid_glass.dart';
 import 'liquid_glass_render_scope.dart';
@@ -93,7 +94,7 @@ class _LiquidGlassBlendGroupState extends State<LiquidGlassBlendGroup> {
 
     return _InheritedLiquidGlassBlendGroup(
       link: _geometryLink,
-      child: ShaderBuilder(
+      child: NullableShaderBuilder(
         (context, shader, child) {
           final renderLink = InheritedGeometryRenderLink.of(context);
 
@@ -168,7 +169,7 @@ class _RawLiquidGlassBlendGroup extends SingleChildRenderObjectWidget {
   });
 
   final double blend;
-  final FragmentShader shader;
+  final FragmentShader? shader;
   final GeometryRenderLink renderLink;
   final GlassGroupLink link;
   final LiquidGlassSettings settings;
@@ -192,6 +193,7 @@ class _RawLiquidGlassBlendGroup extends SingleChildRenderObjectWidget {
   ) {
     renderObject
       ..renderLink = renderLink
+      ..geometryShader = shader
       ..blend = blend
       ..devicePixelRatio = MediaQuery.devicePixelRatioOf(context)
       ..settings = settings
@@ -311,14 +313,23 @@ class RenderLiquidGlassBlendGroup extends RenderLiquidGlassGeometry
   bool _shapeMatchesTransform(RenderObject shape, Matrix4? built) {
     if (built == null || !shape.attached) return false;
     try {
+      // A followed geometry is drawn through [followedTransform], so the
+      // shape must still sit where that transform puts it.
+      final followed = followedTransform;
+      if (followed != null) {
+        return nearlyEqualTransforms(
+          shape.getTransformTo(this),
+          followed.multiplied(built),
+        );
+      }
       return MatrixUtils.matrixEquals(shape.getTransformTo(this), built);
     } catch (_) {
       return false;
     }
   }
 
-  /// Whether [shape] sits in this group exactly where the cached matte was
-  /// built for it. False whenever that can't be told.
+  /// Whether [shape] sits in this group exactly where the cached matte is
+  /// drawn for it. False whenever that can't be told.
   bool _shapeAtCachedTransform(RenderObject shape) {
     final cached = geometry;
     if (cached == null || geometryState != LiquidGlassGeometryState.updated) {
@@ -349,6 +360,7 @@ class RenderLiquidGlassBlendGroup extends RenderLiquidGlassGeometry
       if (!identical(existing.renderObject, renderObject) ||
           existing.shape != shape ||
           existing.glassContainsChild != glassContainsChild ||
+          existing.isCutout != renderObject.isCutout ||
           !_shapeMatchesTransform(renderObject, existing.shapeToGeometry)) {
         return false;
       }
@@ -371,12 +383,36 @@ class RenderLiquidGlassBlendGroup extends RenderLiquidGlassGeometry
   }
 
   double _lastShortestSide = 0.0;
+  CutoutSdfContourBuilder? _cutoutContourBuilder;
+
+  @override
+  Path getPath(List<ShapeGeometry> geometries) {
+    if (_blend > 0.0) {
+      var hasCutout = false;
+      for (final shape in geometries) {
+        if (shape.isCutout) {
+          hasCutout = true;
+          break;
+        }
+      }
+      if (hasCutout) {
+        return (_cutoutContourBuilder ??= CutoutSdfContourBuilder()).buildPath(
+          geometries,
+          blend: _blend,
+          devicePixelRatio: devicePixelRatio,
+        );
+      }
+    }
+    return super.getPath(geometries);
+  }
 
   @override
   void updateShaderWithSettings(
     LiquidGlassSettings settings,
     double devicePixelRatio,
   ) {
+    final shader = geometryShader;
+    if (shader == null) return;
     // The baseline visual thickness was tuned on a 3x Retina display.
     // To maintain this exact logical thickness on all screens, we multiply by (DPR / 3.0).
     // This scales the physical rim width so it always occupies the same logical space.
@@ -384,7 +420,7 @@ class RenderLiquidGlassBlendGroup extends RenderLiquidGlassGeometry
     final effectiveThickness =
         resolveEffectiveGlassThickness(settings, _lastShortestSide);
 
-    geometryShader.setFloatUniforms(initialIndex: 2, (value) {
+    shader.setFloatUniforms(initialIndex: 2, (value) {
       value.setFloats([
         settings.effectiveRefractiveIndex,
         settings.effectiveChromaticAberration,
@@ -396,7 +432,7 @@ class RenderLiquidGlassBlendGroup extends RenderLiquidGlassGeometry
     //   0.0 = classic smooth edge (1.5 * uDpr ramp)
     //   1.0 = frosted native platter edge
     //   2.0 = clear native lens edge (wider AA ramp for jelly-scaled indicators)
-    geometryShader.setFloatUniforms(
+    shader.setFloatUniforms(
       initialIndex: 8 + LiquidGlassBlendGroup.maxShapesPerLayer * 7,
       (value) => value.setFloat(
         settings.frost > 0
@@ -414,7 +450,17 @@ class RenderLiquidGlassBlendGroup extends RenderLiquidGlassGeometry
   void updateGeometryShaderShapes(
     List<ShapeGeometry> shapes,
   ) {
-    if (shapes.length > LiquidGlassBlendGroup.maxShapesPerLayer) {
+    final shader = geometryShader;
+    if (shader == null) return;
+    var totalSlots = 0;
+    for (final shape in shapes) {
+      final raw = shape.shape;
+      totalSlots +=
+          (raw is LiquidArrowedRoundedSuperellipse && raw.arrowHeight > 0.0)
+              ? 2
+              : 1;
+    }
+    if (totalSlots > LiquidGlassBlendGroup.maxShapesPerLayer) {
       throw UnsupportedError(
         'Only ${LiquidGlassBlendGroup.maxShapesPerLayer} shapes are supported '
         'at the moment!',
@@ -423,22 +469,57 @@ class RenderLiquidGlassBlendGroup extends RenderLiquidGlassGeometry
 
     double maxShortest = 0.0;
     for (final shape in shapes) {
-      final s = shape.shapeBounds.shortestSide;
+      if (shape.isCutout) continue;
+      final raw = shape.shape;
+      final s = raw is LiquidArrowedRoundedSuperellipse
+          ? raw.bodyRectFor(shape.shapeBounds).shortestSide
+          : shape.shapeBounds.shortestSide;
       if (s > maxShortest) maxShortest = s;
     }
     if (maxShortest != _lastShortestSide) {
       _lastShortestSide = maxShortest;
       final scale = devicePixelRatio / 3.0;
-      geometryShader.setFloat(
+      shader.setFloat(
         4,
         resolveEffectiveGlassThickness(settings, _lastShortestSide) * scale,
       );
     }
 
-    geometryShader.setFloatUniforms(initialIndex: 6, (value) {
-      value.setFloat(shapes.length.toDouble());
+    shader.setFloatUniforms(initialIndex: 6, (value) {
+      value.setFloat(totalSlots.toDouble());
       value.setFloat(devicePixelRatio);
       for (final shape in shapes) {
+        final raw = shape.shape;
+        if (raw is LiquidArrowedRoundedSuperellipse && raw.arrowHeight > 0.0) {
+          final outer = shape.shapeBounds;
+          final renderSize =
+              shape.renderObject.hasSize ? shape.renderObject.size : outer.size;
+          final layout = resolvePopoverArrowSlotLayout(raw, outer, renderSize);
+          final body = layout.bodyRect;
+          final bodyR = layout.bodyRadius;
+          // Slot 1: superellipse popover body.
+          final typeSign = shape.isCutout ? -1.0 : 1.0;
+          value
+            ..setFloat(typeSign * RawShapeType.squircle.shaderIndex)
+            ..setFloat(body.center.dx * devicePixelRatio)
+            ..setFloat(body.center.dy * devicePixelRatio)
+            ..setFloat(body.width * devicePixelRatio)
+            ..setFloat(body.height * devicePixelRatio)
+            ..setFloat(bodyR * devicePixelRatio)
+            ..setFloat(bodyR * devicePixelRatio);
+
+          // Slot 2: rounded isosceles arrow primitive rooted inside the body.
+          value
+            ..setFloat(typeSign * RawShapeType.popoverArrow.shaderIndex)
+            ..setFloat(layout.innerApex.dx * devicePixelRatio)
+            ..setFloat(layout.innerApex.dy * devicePixelRatio)
+            ..setFloat(layout.triHalfWidth * devicePixelRatio)
+            ..setFloat(layout.triHeight * devicePixelRatio)
+            ..setFloat(layout.tipRadius * devicePixelRatio)
+            ..setFloat(layout.dirCode);
+          continue;
+        }
+
         final center = shape.shapeBounds.center;
         final size = shape.shapeBounds.size;
         // 7-float per-shape stride: type, center.xy, size.xy, top corner
@@ -447,7 +528,7 @@ class RenderLiquidGlassBlendGroup extends RenderLiquidGlassGeometry
         // (mathematical identity, no behavior change). See sdf.glsl's
         // shape-slot layout comment.
         value
-          ..setFloat(shape.rawShapeType.shaderIndex)
+          ..setFloat(shape.signedShaderIndex)
           ..setFloat(center.dx * devicePixelRatio)
           ..setFloat(center.dy * devicePixelRatio)
           ..setFloat(size.width * devicePixelRatio)
@@ -484,8 +565,10 @@ class RenderLiquidGlassBlendGroup extends RenderLiquidGlassGeometry
         );
         shapes.add(shapeData);
 
-        layerBounds = layerBounds?.expandToInclude(shapeData.shapeBounds) ??
-            shapeData.shapeBounds;
+        if (!shapeData.isCutout) {
+          layerBounds = layerBounds?.expandToInclude(shapeData.shapeBounds) ??
+              shapeData.shapeBounds;
+        }
 
         final existingShape =
             cachedShapes.length > index ? cachedShapes[index] : null;
@@ -493,12 +576,21 @@ class RenderLiquidGlassBlendGroup extends RenderLiquidGlassGeometry
         if (existingShape == null ||
             !identical(existingShape.renderObject, renderObject) ||
             existingShape.shapeBounds != shapeData.shapeBounds ||
-            existingShape.shape != shapeData.shape) {
+            existingShape.shape != shapeData.shape ||
+            existingShape.isCutout != shapeData.isCutout) {
           anyShapeChangedInLayer = true;
         }
       } catch (e) {
         debugPrint('Failed to compute shape info: $e');
       }
+    }
+
+    if (layerBounds == null) {
+      return (
+        Rect.zero,
+        const <ShapeGeometry>[],
+        anyShapeChangedInLayer || cachedShapes.isNotEmpty,
+      );
     }
 
     return (
@@ -508,7 +600,7 @@ class RenderLiquidGlassBlendGroup extends RenderLiquidGlassGeometry
       // that band plus a transparent border texel, since the matte's edge
       // texels are what the shadow blurs and what the render pass clamps to
       // outside the matte.
-      (layerBounds ?? Rect.zero).inflate(
+      layerBounds.inflate(
         blend * .25 + 3 / devicePixelRatio,
       ),
       shapes,
@@ -538,14 +630,17 @@ class RenderLiquidGlassBlendGroup extends RenderLiquidGlassGeometry
     for (final shapeEntry in link.shapeEntries) {
       final renderObject = shapeEntry.key;
       if (!renderObject.glassVisible ||
+          renderObject.isCutout ||
           !renderObject.attached ||
           renderObject.glassContainsChild != insideGlass) {
         continue;
       }
 
-      // Fetch the true live paint transform. Since paint-only animations
-      // (LiquidStretch, scale) bypass SDF geometry rebuilds, we must NOT use
-      // transforming caches derived from the old layout geometry.
+      // Fetch the true live paint transform. Paint-only animations
+      // (LiquidStretch, scale) bypass SDF geometry rebuilds — inside a group
+      // the cached geometry follows a uniform scale of all its shapes via
+      // [followedTransform] — so we must NOT use transforming caches derived
+      // from the old layout geometry.
       final transform = renderObject.getTransformTo(from);
 
       renderObject.paintFromLayer(context, transform, offset);
@@ -583,6 +678,7 @@ class RenderLiquidGlassBlendGroup extends RenderLiquidGlassGeometry
       renderObject: renderObject,
       shape: shape,
       glassContainsChild: glassContainsChild,
+      isCutout: renderObject.isCutout,
       shapeBounds: blendGroupRect,
       shapeToGeometry: transformToGeometry,
     );

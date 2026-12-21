@@ -11,7 +11,7 @@
 #      a Flutter SDK is available, failing on any `[WARNING]` or compiler error.
 #
 # Usage:
-#   bash scripts/validate_shaders.sh
+#   bash scripts/validate_shaders.sh [--require-glslang] [--require-impellerc]
 #
 # Install glslang (if running without Flutter SDK):
 #   macOS:   brew install glslang
@@ -19,6 +19,20 @@
 #   Windows: choco install glslang
 
 set -euo pipefail
+
+REQUIRE_GLSLANG=false
+REQUIRE_IMPELLERC=false
+for arg in "$@"; do
+  case "$arg" in
+    --require-glslang) REQUIRE_GLSLANG=true ;;
+    --require-impellerc) REQUIRE_IMPELLERC=true ;;
+    *)
+      echo "❌  Unknown argument: $arg"
+      echo "    Usage: bash scripts/validate_shaders.sh [--require-glslang] [--require-impellerc]"
+      exit 2
+      ;;
+  esac
+done
 
 # ── Path resolution ───────────────────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -47,11 +61,8 @@ done
 
 IMPELLERC=""
 SHADER_LIB_DIR=""
-if command -v impellerc &>/dev/null; then
-  IMPELLERC="$(command -v impellerc)"
-elif command -v flutter &>/dev/null; then
+if command -v flutter &>/dev/null; then
   FLUTTER_ROOT="$(resolve_flutter_root "$(command -v flutter)")"
-  SHADER_LIB_DIR="$FLUTTER_ROOT/bin/cache/artifacts/shader_lib"
   for cand in \
     "$FLUTTER_ROOT"/bin/cache/artifacts/engine/darwin-arm64/impellerc \
     "$FLUTTER_ROOT"/bin/cache/artifacts/engine/darwin-x64/impellerc \
@@ -64,6 +75,19 @@ elif command -v flutter &>/dev/null; then
     fi
   done
 fi
+if [[ -z "$IMPELLERC" ]] && command -v impellerc &>/dev/null; then
+  IMPELLERC="$(command -v impellerc)"
+fi
+if [[ -n "$IMPELLERC" ]]; then
+  for cand_lib in \
+    "$(dirname "$IMPELLERC")/shader_lib" \
+    "$(cd "$(dirname "$IMPELLERC")/../.." && pwd)/shader_lib"; do
+    if [[ -d "$cand_lib" ]]; then
+      SHADER_LIB_DIR="$cand_lib"
+      break
+    fi
+  done
+fi
 
 if [[ -z "$VALIDATOR" && -z "$IMPELLERC" ]]; then
   echo "❌  Neither glslangValidator nor Flutter impellerc was found."
@@ -72,6 +96,19 @@ if [[ -z "$VALIDATOR" && -z "$IMPELLERC" ]]; then
   echo "      macOS:   brew install glslang   (or add flutter to PATH)"
   echo "      Ubuntu:  sudo apt-get install glslang-tools"
   echo "      Windows: choco install glslang"
+  exit 1
+fi
+
+if $REQUIRE_GLSLANG && [[ -z "$VALIDATOR" ]]; then
+  echo "❌  --require-glslang was set, but glslangValidator was not found in PATH."
+  exit 1
+fi
+
+if $REQUIRE_IMPELLERC && [[ -z "$IMPELLERC" || ! -d "$SHADER_LIB_DIR" ]]; then
+  echo "❌  --require-impellerc was set, but Flutter impellerc or shader_lib was not found."
+  echo "    IMPELLERC:      ${IMPELLERC:-<missing>}"
+  echo "    SHADER_LIB_DIR: ${SHADER_LIB_DIR:-<missing>}"
+  echo "    Hint: run 'flutter precache --linux' (or --macos) to download engine artifacts."
   exit 1
 fi
 
@@ -164,10 +201,11 @@ if [[ -n "$VALIDATOR" ]]; then
 else
   echo "  glslang:    (not installed — skipped)"
 fi
-if [[ -n "$IMPELLERC" ]]; then
+if [[ -n "$IMPELLERC" && -d "$SHADER_LIB_DIR" ]]; then
   echo "  impellerc:  $IMPELLERC"
+  echo "  shader_lib: $SHADER_LIB_DIR"
 else
-  echo "  impellerc:  (not in PATH — skipped)"
+  echo "  impellerc:  (not available — skipped)"
 fi
 echo "  Shader dir: $SHADER_DIR"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -213,6 +251,9 @@ for frag in "$SHADER_DIR"/*.frag; do
   # 3. Flutter impellerc multi-target runtime stage check (when available).
   # Treats any `[WARNING]` (including flutter/flutter#190809) or non-zero exit
   # code as a hard failure so Web/Windows shader warnings never slip through.
+  # Also checks the compiled Metal `.iplr` size against a hard ceiling so
+  # unrolling/inlining blowups (see #650) cannot silently regress GPU occupancy.
+  metal_size_note=""
   if [[ -n "$IMPELLERC" && -d "$SHADER_LIB_DIR" ]]; then
     imp_status=0
     imp_out=$("$IMPELLERC" \
@@ -233,6 +274,36 @@ for frag in "$SHADER_DIR"/*.frag; do
       while IFS= read -r line; do
         [[ -n "$line" ]] && clean_output+="  ❌  [impellerc] $line"$'\n'
       done <<< "$imp_out"
+    else
+      metal_iplr="$TMP_DIR/$name.metal.iplr"
+      metal_status=0
+      metal_out=$("$IMPELLERC" \
+        --runtime-stage-metal \
+        --iplr \
+        --input="$frag" \
+        --input-type=frag \
+        --sl="$metal_iplr" \
+        --spirv="$TMP_DIR/$name.metal.spv" \
+        --include="$SHADER_DIR" \
+        --include="$SHADER_LIB_DIR" 2>&1) || metal_status=$?
+
+      if [[ $metal_status -ne 0 ]]; then
+        has_error=true
+        while IFS= read -r line; do
+          [[ -n "$line" ]] && clean_output+="  ❌  [impellerc:metal] $line"$'\n'
+        done <<< "$metal_out"
+      elif [[ -f "$metal_iplr" ]]; then
+        metal_bytes="$(wc -c < "$metal_iplr" | tr -d '[:space:]')"
+        metal_kb="$(( (metal_bytes + 512) / 1024 ))"
+        metal_size_note=" [Metal: ${metal_kb} KB]"
+        # 256 KB ceiling (all 6 shaders are <= 115 KB; catches accidental
+        # loop-unrolling / multi-tap inlining explosions like #650's 2.29 MB).
+        max_metal_bytes=262144
+        if [[ "$metal_bytes" -gt "$max_metal_bytes" ]]; then
+          has_error=true
+          clean_output+="  ❌  [Metal size] $name compiled to ${metal_bytes} bytes (${metal_kb} KB), exceeding the ${max_metal_bytes}-byte (256 KB) budget. Avoid unrolling large SDF evaluators across multiple call sites."$'\n'
+        fi
+      fi
     fi
   fi
 
@@ -246,9 +317,9 @@ for frag in "$SHADER_DIR"/*.frag; do
     WARN=$((WARN + 1))
   else
     if $has_impeller_warn; then
-      echo "PASS  $name  (Impeller extensions suppressed)"
+      echo "PASS  $name${metal_size_note}  (Impeller extensions suppressed)"
     else
-      echo "PASS  $name"
+      echo "PASS  $name${metal_size_note}"
     fi
     PASS=$((PASS + 1))
   fi
