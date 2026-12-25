@@ -46,6 +46,7 @@ void main() {
         addTearDown(tester.view.reset);
 
         final controller = MagnifierController();
+        addTearDown(controller.removeFromOverlay);
         final info = ValueNotifier<MagnifierInfo>(
           infoAt(gesture: const Offset(201, 400)),
         );
@@ -148,6 +149,7 @@ void main() {
       'hides when finger drags past hideBelowThreshold below the caret line',
       (tester) async {
         final controller = MagnifierController();
+        addTearDown(controller.removeFromOverlay);
         final info = ValueNotifier<MagnifierInfo>(
           infoAt(gesture: const Offset(200, 400)),
         );
@@ -224,6 +226,7 @@ void main() {
       'adaptiveConfiguration builds on iOS/Android and returns null on desktop',
       (tester) async {
         final controller = MagnifierController();
+        addTearDown(controller.removeFromOverlay);
         final info = ValueNotifier<MagnifierInfo>(
           infoAt(gesture: const Offset(200, 400)),
         );
@@ -241,33 +244,47 @@ void main() {
           ),
         );
 
-        debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-        expect(
-          GlassTextMagnifier.adaptiveConfiguration
-              .magnifierBuilder(captured, controller, info),
-          isA<GlassTextMagnifier>(),
-        );
+        for (final mobilePlatform in [
+          TargetPlatform.iOS,
+          TargetPlatform.android,
+        ]) {
+          debugDefaultTargetPlatformOverride = mobilePlatform;
+          expect(
+            GlassTextMagnifier.adaptiveConfiguration
+                .magnifierBuilder(captured, controller, info),
+            isA<GlassTextMagnifier>(),
+          );
+          expect(
+            GlassTextMagnifier.configuration()
+                .magnifierBuilder(captured, controller, info),
+            isA<GlassTextMagnifier>(),
+          );
+        }
 
-        debugDefaultTargetPlatformOverride = TargetPlatform.android;
-        expect(
-          GlassTextMagnifier.adaptiveConfiguration
-              .magnifierBuilder(captured, controller, info),
-          isA<GlassTextMagnifier>(),
-        );
-
-        debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
-        expect(
-          GlassTextMagnifier.adaptiveConfiguration
-              .magnifierBuilder(captured, controller, info),
-          isNull,
-        );
-
-        // Explicit mobileOnly: false enables magnifier on desktop too.
-        expect(
-          GlassTextMagnifier.configuration(mobileOnly: false)
-              .magnifierBuilder(captured, controller, info),
-          isA<GlassTextMagnifier>(),
-        );
+        for (final nonMobilePlatform in [
+          TargetPlatform.macOS,
+          TargetPlatform.windows,
+          TargetPlatform.linux,
+          TargetPlatform.fuchsia,
+        ]) {
+          debugDefaultTargetPlatformOverride = nonMobilePlatform;
+          expect(
+            GlassTextMagnifier.adaptiveConfiguration
+                .magnifierBuilder(captured, controller, info),
+            isNull,
+          );
+          expect(
+            GlassTextMagnifier.configuration()
+                .magnifierBuilder(captured, controller, info),
+            isNull,
+          );
+          // Explicit mobileOnly: false enables magnifier on non-mobile targets.
+          expect(
+            GlassTextMagnifier.configuration(mobileOnly: false)
+                .magnifierBuilder(captured, controller, info),
+            isA<GlassTextMagnifier>(),
+          );
+        }
 
         debugDefaultTargetPlatformOverride = null;
       },
@@ -333,6 +350,67 @@ void main() {
         expect(
           cfg.magnifierConfiguration,
           GlassTextMagnifier.adaptiveConfiguration,
+        );
+      },
+    );
+
+    testWidgets(
+      'updates CurvedAnimation curve when animationCurve changes in didUpdateWidget',
+      (tester) async {
+        final controller = MagnifierController();
+        addTearDown(controller.removeFromOverlay);
+        final info = ValueNotifier<MagnifierInfo>(
+          infoAt(gesture: const Offset(201, 400)),
+        );
+        addTearDown(info.dispose);
+
+        await tester.pumpWidget(
+          wrapApp(
+            Stack(
+              children: [
+                GlassTextMagnifier(
+                  controller: controller,
+                  magnifierInfo: info,
+                  animationCurve: Curves.linear,
+                ),
+              ],
+            ),
+          ),
+        );
+        controller.animationController!
+          ..stop()
+          ..value = 0.5;
+        await tester.pump();
+
+        expect(
+          tester
+              .widget<RawMagnifier>(find.byType(RawMagnifier))
+              .decoration
+              .opacity,
+          closeTo(0.5, 1e-6),
+        );
+
+        await tester.pumpWidget(
+          wrapApp(
+            Stack(
+              children: [
+                GlassTextMagnifier(
+                  controller: controller,
+                  magnifierInfo: info,
+                  animationCurve: const Threshold(0.25),
+                ),
+              ],
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(
+          tester
+              .widget<RawMagnifier>(find.byType(RawMagnifier))
+              .decoration
+              .opacity,
+          closeTo(1.0, 1e-6),
         );
       },
     );

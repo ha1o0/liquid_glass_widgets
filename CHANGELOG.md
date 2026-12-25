@@ -1,3 +1,40 @@
+# 1.33.0
+
+Adds custom trigger widget support for `GlassBarItem.menu`, prioritizes shedding scroll-edge blur before stepping down glass quality in `GlassAdaptiveScope`, fixes `GlassDatePicker.compact` overflow under large Dynamic Type, and hardens resource and GPU memory lifecycle across the entire library.
+
+## Features
+
+- **Custom trigger widgets in `GlassBarItem.menu` (#709, #710):** Added an optional `child` parameter (mutually exclusive with `icon`) for rich pull-down triggers such as an icon, label, and chevron row — mirroring SwiftUI's `Menu { ... } label: { ... }` toolbar pattern. Triggers measure intrinsically across `GlassAppBar.pinned`, `GlassPinnedBarChrome`, and `GlassNavigationShell`, inherit tinted and prominent contrast, stay horizontal by default on iPhone Duo, collapse into `•••` on overflow, and morph the full capsule into `GlassMenu` while keeping existing `icon:` call sites compatible.
+
+## Performance & Reliability
+
+- **Shed `GlassScrollEdgeStyle.blur` before lowering glass quality (#702, #703):** Under sustained raster pressure, `GlassAdaptiveScope` now switches active `GlassScrollEdgeStyle.blur` edges to `.soft` first — preserving `premium` or `standard` glass when edge blur is the bottleneck, avoiding `minimal ↔ standard` oscillation on recovery, and rebuilding only the edge overlays.
+- **Full-package memory, GPU & lifecycle leak fixes (#704–#708):** Eliminated animation, timer, listener, shader, clip-layer, baked-shadow, and captured-texture leaks across transient overlays, modal sheets, navigation surfaces, tab bars, GPU glass layers, scopes, inputs, and interactive controls during mid-animation dismissal, route pops, controller swaps, quality downgrades, and app pause/resume. All 5,400+ tests now run under global `LeakTesting` by default.
+
+## Bug Fixes
+
+- **`GlassDatePicker.compact` Dynamic Type & narrow-width layout (#708):** Compact date and time pills now wrap cleanly and grow vertically from their 36 pt baseline under large accessibility text scaling (2.0×–3.0× AX5) or narrow containers without overflowing horizontally.
+
+Thanks to [@yuanzhihong1](https://github.com/yuanzhihong1) (#709) for requesting custom `GlassBarItem.menu` triggers and [@addmine1127](https://github.com/addmine1127) (#702) for proposing independent scroll-edge blur adaptation.
+
+# 1.32.1
+
+Calibrates iOS 27 regular and clear rim refraction and iOS 26 clarity, dome refraction, and tone against live UIKit, removes a redundant Dark Mode backdrop pass, fixes `GlassAdaptiveScope` recovery after display refresh-rate changes, and fixes `GlassTextMagnifier` builds on Flutter forks that extend `TargetPlatform`.
+
+## Performance
+
+- **Eliminated redundant frost-weight backdrop pass in iOS 27 Dark Mode (#696):** Set `LiquidGlassSettings.ios27Dark.frostWeight` (and `GlassThemeSettings.ios27Dark.frostWeight`) to `1.0`, removing an extra `BackdropFilterLayer` / color-matrix pass on Dark iOS 27 frosted surfaces while bringing high-contrast content closer to native iOS 27 brightness. `ios27Light` keeps `frostWeight: 2.0` to preserve bright frosted clarity over dense black-on-white typography.
+
+## Bug Fixes
+
+- **iOS 26 live Liquid Glass clarity, refraction, and tone parity (#698):** Calibrated `LiquidGlassSettings.ios26Light` and `LiquidGlassSettings.ios26Dark` (`GlassStyle.ios26`) directly against live iOS 26.0 UIKit — replacing the over-blurred `14 pt` backdrop with crisp size-adaptive low blur (`2.5–7.0 pt`), matching iOS 26's deeper spherical dome refraction, subtle exterior rim pickup, and balanced Light/Dark face tone while removing the extra frost-weight backdrop pass in both modes.
+- **iOS 27 background rim refraction parity (#694):** Calibrated iOS 27 frosted glass (`GlassTabBar`, buttons, and size-adaptive platters on `GlassQuality.premium`) to match native iOS 27 UIKit rim refraction depth, curvature, contrast, and subtle exterior rim color pickup in both Light and Dark modes, while keeping custom presets unchanged.
+- **iOS 27 clear glass edge refraction parity (#695):** Calibrated `LiquidGlassSettings.ios27Clear` (`GlassButtonStyle.clear` and custom clear glass surfaces on `GlassQuality.premium`) to adapt rim refraction width and curvature smoothly across control heights from compact `mini` buttons to large platters in both Light and Dark modes, while keeping `ios26Clear` and explicit thickness overrides unchanged.
+- **`GlassAdaptiveScope` recovery after display refresh-rate changes (#700):** Preserves active quality, `frostStep` state, warm-up progress, and cooldown timing when the display's refresh rate changes (such as 60 ↔ 120 Hz) instead of resetting monitoring state. Fixes degraded scopes staying stuck at reduced quality or frost-off even after frame times recover, and avoids spurious quality-change callbacks.
+- **Builds on Flutter forks with extra `TargetPlatform` values (#697, #699):** Replaced exhaustive `switch (defaultTargetPlatform)` checks in `GlassTextMagnifier` so apps build cleanly on SDK forks that extend `TargetPlatform` (such as OpenHarmony). Non-iOS/Android platforms return `null` by default (matching desktop and web) and can opt in via `GlassTextMagnifier.configuration(mobileOnly: false)` or a custom `magnifierConfiguration`.
+
+Thanks to [@erenmalkoc](https://github.com/erenmalkoc) (#699), [@isfk](https://github.com/isfk) (#697), and [@AlexDochioiu](https://github.com/AlexDochioiu) (#700) for their fixes and detailed bug reports.
+
 # 1.32.0
 
 Adds `AdaptiveGlass.cutout` for GPU-carved glass geometry, `GlassAppBar.scrollController` and adaptive minimal-quality blur fallback, half-resolution and off-strip `ProgressiveBlur` speedups, production layer and animation leak fixes, and a unified flagship showcase and README refresh.

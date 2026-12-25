@@ -26,6 +26,7 @@ final class ResolvedGlassFaceOptics {
     required this.effectiveFrostSigma,
     this.effectiveFrostOpacity = 1.0,
     this.effectiveThickness = 0.0,
+    this.effectiveRefractScale = 1.0,
     this.shadowOpacityScale = 1.0,
   });
 
@@ -42,6 +43,7 @@ final class ResolvedGlassFaceOptics {
     effectiveFrostSigma: 0.0,
     effectiveFrostOpacity: 1.0,
     effectiveThickness: 0.0,
+    effectiveRefractScale: 1.0,
     shadowOpacityScale: 1.0,
   );
 
@@ -90,10 +92,10 @@ final class ResolvedGlassFaceOptics {
   /// Effective frost cloud opacity `[0..1]`.
   ///
   /// - **iOS 27:** Matches live iOS 27 `inputBlurFillNormalOpacity = 0.50`
-  ///   light / `0.65` dark on small/medium controls (`h <= 64 pt`, including
-  ///   buttons and tab bars) so scrolling content and bevel refractions remain
-  ///   crisp, ramping smoothly up to `1.0` on large platters (`h >= 160 pt`) so
-  ///   large cards unlock the zero-`FrostRows` / single-pass shader fast path.
+  ///   in both light and dark appearances on small/medium controls (`h <= 64 pt`,
+  ///   including buttons and tab bars) so scrolling content and bevel refractions
+  ///   remain crisp, ramping smoothly up to `1.0` on large platters (`h >= 160 pt`)
+  ///   so large cards unlock the zero-`FrostRows` / single-pass shader fast path.
   /// - **iOS 26:** Resolves to `1.0` (single-pass full-shape frost, zero
   ///   `FrostRows`, 1–4 tap full-resolution cloud read), matching CoreAnimation
   ///   iOS 26's heavy blur without iOS 27's directional ghost pass.
@@ -102,12 +104,28 @@ final class ResolvedGlassFaceOptics {
   /// overlay platters at `1.0`) pass through unchanged.
   final double effectiveFrostOpacity;
 
-  /// Effective bevel thickness in logical pixels, synchronized between the
-  /// cached geometry matte and the render pass. For tiny size-adaptive pills
-  /// (`h < 44 pt`) this caps smoothly at `max(8.0, 0.75 * h)` so refraction
-  /// does not over-bend the center; standard controls (`h >= 44 pt`) keep
-  /// `settings.effectiveThickness` unchanged.
+  /// Effective bevel thickness in 3×-referenced logical units (`3.0 * B_pt`),
+  /// synchronized between the cached geometry matte and the render pass.
+  ///
+  /// For size-adaptive iOS 26/27 paraxial presets at the baseline
+  /// `thickness: 32.0`, this follows live CoreAnimation
+  /// `inputInnerRefractionHeight = min(0.25 * h, 20.0)` pt
+  /// (`clamp(0.75 * h, 8.0, 60.0)`), giving `33.0` at `44 pt`, `42.0` at
+  /// `56 pt`, `46.5` at `62 pt` (`UITabBar`), and `60.0` at `≥ 80 pt`.
+  /// For `ios27Clear` (`thickness: 40.0`), this follows `min(0.36 * h, 20.0)`
+  /// pt (`clamp(1.08 * h, 8.0, 60.0)`). Explicit caller thickness overrides
+  /// keep the small-pill safety cap without scaling upward.
   final double effectiveThickness;
+
+  /// Multiplier applied to `uOpticalProps.w` (`uRefractScale`) so the
+  /// CoreAnimation dome profile `A * (1 - sqrt(1 - t^2))` matches live
+  /// CoreAnimation `inputInnerRefractionAmount` (`-min(0.50 * h, 60.0)` pt for
+  /// iOS 27 `.regular`, `-min(0.65 * h, 60.0)` pt for iOS 27 `.clear`,
+  /// `-min(0.80 * h, 60.0)` pt for iOS 26 `.regular`) across all control
+  /// heights while keeping custom `refractiveIndex` linear down to `n = 1.0`.
+  /// Always `1.0` outside size-adaptive iOS 26/27 regular and clear paraxial
+  /// presets.
+  final double effectiveRefractScale;
 
   /// Multiplier applied to drop-shadow alpha for large size-adaptive platters:
   /// `1.0` for small/medium controls (`h <= 64 pt`), easing smoothly down to
@@ -143,15 +161,40 @@ double _lerp(double a, double b, double t) => a + (b - a) * t;
 double quantizeSigmaHalfPt(double sigma) =>
     sigma <= 0 ? 0.0 : (sigma * 2.0).round() / 2.0;
 
+bool _isIos27Settings(LiquidGlassSettings settings) {
+  final bool isDark = settings.frostClamp < 0.0;
+  final int colorRgb = settings.glassColor.toARGB32() & 0x00FFFFFF;
+  return settings.rimShade > 0.0 ||
+      (!isDark && colorRgb == 0xF8F8F8) ||
+      (isDark && (settings.frostClamp - (-0.45)).abs() < 0.01);
+}
+
+bool _isIos27ClearBaseline(LiquidGlassSettings settings) =>
+    settings.bodyMode == GlassBodyMode.clear &&
+    settings.frost <= 0.001 &&
+    settings.lensModel == GlassLensModel.paraxial &&
+    settings.rimShade > 0.0 &&
+    settings.rimShadeEnds < 0.01 &&
+    (settings.thickness - 40.0).abs() < 0.01;
+
 /// Resolves the logical bevel thickness shared between the cached geometry
 /// matte (`RenderLiquidGlassBlendGroup`) and the render pass
 /// (`LiquidGlassRenderObject`).
 ///
-/// When `settings.sizeAdaptive` is enabled and `shortestSide` is positive,
-/// compact controls (`h < 44 pt`, e.g. 24–36 pt pills/badges) cap their bevel
-/// smoothly at `max(8.0, shortestSide * 0.75)` so refraction never over-bends
-/// the interior; all standard controls (`h >= 44 pt`) and non-adaptive
-/// settings keep `settings.effectiveThickness` unchanged.
+/// When `settings.sizeAdaptive` is enabled and `shortestSide` is positive:
+/// - iOS 26 and iOS 27 adaptive paraxial presets (`thickness == 32.0`) track
+///   live CoreAnimation `inputInnerRefractionHeight = min(0.25 * h, 20.0)` pt
+///   (`clamp(0.75 * h, 8.0, 60.0)` in 3×-referenced units, scaled by
+///   `visibility`): `18.0` at `24 pt`, `33.0` at `44 pt`, `42.0` at `56 pt`,
+///   `46.5` at `62 pt` (`GlassTabBar`), and `60.0` at `h >= 80 pt`.
+/// - iOS 27 clear paraxial presets (`ios27Clear`, `thickness == 40.0`) track
+///   live iOS 27 CoreAnimation `.clear` `inputInnerRefractionHeight =
+///   min(0.36 * h, 20.0)` pt (`clamp(1.08 * h, 8.0, 60.0)` in 3×-referenced
+///   units, scaled by `visibility`): `30.24` at `28 pt`, `36.72` at `34 pt`,
+///   `47.52` at `44 pt`, `54.0` at `50 pt`, and `60.0` at `h >= 55.6 pt`.
+/// - Explicit caller overrides away from the preset baseline keep the
+///   compact-pill safety cap `min(base, max(8.0, 0.75 * h))`.
+/// - Non-adaptive settings return `settings.effectiveThickness` unchanged.
 double resolveEffectiveGlassThickness(
   LiquidGlassSettings settings,
   double shortestSide,
@@ -162,6 +205,18 @@ double resolveEffectiveGlassThickness(
       !shortestSide.isFinite ||
       shortestSide <= 0.0) {
     return base;
+  }
+  final bool usesEraRegularBaseline =
+      settings.bodyMode == GlassBodyMode.adaptive &&
+          settings.lensModel == GlassLensModel.paraxial &&
+          (settings.thickness - 32.0).abs() < 0.01;
+  if (usesEraRegularBaseline) {
+    final target = (shortestSide * 0.75).clamp(8.0, 60.0);
+    return target * settings.visibility.clamp(0.0, 1.0);
+  }
+  if (_isIos27ClearBaseline(settings)) {
+    final target = (shortestSide * 1.08).clamp(8.0, 60.0);
+    return target * settings.visibility.clamp(0.0, 1.0);
   }
   final cap = math.max(8.0, shortestSide * 0.75);
   return math.min(base, cap);
@@ -201,7 +256,8 @@ ResolvedGlassFaceOptics resolveGlassFaceOptics(
   final baseFrost = settings.effectiveFrost;
   final effectiveThickness =
       resolveEffectiveGlassThickness(settings, shortestSide);
-  ResolvedGlassFaceOptics inactive() => ResolvedGlassFaceOptics(
+  ResolvedGlassFaceOptics inactive({double refractScale = 1.0}) =>
+      ResolvedGlassFaceOptics(
         faceBlack: 0.0,
         faceWhite: 0.0,
         faceMaxLuma: 1.0,
@@ -212,13 +268,29 @@ ResolvedGlassFaceOptics resolveGlassFaceOptics(
         lumaBracketTint: 0.0,
         effectiveFrostSigma: baseFrost,
         effectiveFrostOpacity: settings.frostOpacity.clamp(0.0, 1.0),
-        effectiveThickness: settings.effectiveThickness,
+        effectiveThickness: effectiveThickness,
+        effectiveRefractScale: refractScale,
         shadowOpacityScale: 1.0,
       );
 
   if (!settings.sizeAdaptive ||
       settings.bodyMode == GlassBodyMode.clear ||
       settings.visibility <= 0.001) {
+    // Live iOS 27 CoreAnimation `.clear` keeps `uFace` disabled (uses the
+    // shader's appearance-invariant `isClearGlass` additive lift), while
+    // tracking `B = min(0.36 * h, 20.0)` pt and `A = min(0.65 * h, 60.0)` pt
+    // across all native heights (`28..120+ pt`). With preset `n = 1.28`,
+    // `8 * (n - 1) = 2.24`, so scaling by `A / (2.24 * B)` hits exact `A`
+    // while keeping custom `refractiveIndex` linear down to `0` at `n = 1.0`.
+    if (settings.sizeAdaptive &&
+        settings.visibility > 0.001 &&
+        shortestSide.isFinite &&
+        shortestSide > 0.0 &&
+        _isIos27ClearBaseline(settings)) {
+      final double baseBevelPt = (0.36 * shortestSide).clamp(8.0 / 3.0, 20.0);
+      final double targetAmpPt = math.min(0.65 * shortestSide, 60.0);
+      return inactive(refractScale: targetAmpPt / (2.24 * baseBevelPt));
+    }
     return inactive();
   }
 
@@ -236,9 +308,7 @@ ResolvedGlassFaceOptics resolveGlassFaceOptics(
   final int colorRgb = settings.glassColor.toARGB32() & 0x00FFFFFF;
   // Identify iOS 27 vs iOS 26 cleanly even when rimShade is scaled toward 0
   // during GlassModalSheet fade-out.
-  final bool isIos27 = settings.rimShade > 0.0 ||
-      (!isDark && colorRgb == 0xF8F8F8) ||
-      (isDark && (settings.frostClamp - (-0.45)).abs() < 0.01);
+  final bool isIos27 = _isIos27Settings(settings);
 
   final presetColor = isIos27
       ? (isDark
@@ -317,21 +387,24 @@ ResolvedGlassFaceOptics resolveGlassFaceOptics(
       bleedSign = 1.0;
     }
   } else {
+    // Live iOS 26.0 CoreAnimation glassBackground (iPhone 17 Pro, 23A343):
+    // crisp low-blur liquid glass (inputBlurRadius = 1.33..4.0 pt -> Flutter
+    // Gaussian sigma 2.5..7.0 pt, zero blurFill cloud, zero frostWeight).
     if (isDark) {
-      faceBlack = _lerp(0.06, 0.14, largeT);
-      faceWhite = _lerp(0.72, 0.48, largeT);
+      faceBlack = _lerp(0.18, 0.15, ios27DarkCapT);
+      faceWhite = _lerp(0.84, 0.56, ios27DarkCapT);
       faceMaxLuma = 0.97;
-      faceFillAlpha = -_lerp(0.06, 0.16, largeT);
-      faceChroma = 1.15;
-      bleedStrength = 0.55 * largeT;
+      faceFillAlpha = -_lerp(0.38, 0.40, ios27DarkCapT);
+      faceChroma = 0.90;
+      bleedStrength = 0.80 * largeT;
       bleedSign = -1.0;
     } else {
-      faceBlack = _lerp(0.36, 0.42, largeT);
+      faceBlack = _lerp(0.42, 0.50, largeT);
       faceWhite = 0.97;
       faceMaxLuma = 0.97;
-      faceFillAlpha = _lerp(0.22, 0.44, largeT);
-      faceChroma = _lerp(1.15, 0.95, largeT);
-      bleedStrength = 0.35 * largeT;
+      faceFillAlpha = 0.43;
+      faceChroma = 1.00;
+      bleedStrength = 0.50 * largeT;
       bleedSign = 1.0;
     }
   }
@@ -355,23 +428,30 @@ ResolvedGlassFaceOptics resolveGlassFaceOptics(
   //   on iOS 27 also guarantees Impeller's GlassBackdropGroup filter cache
   //   (all_filters_equal) never busts when 44 pt app-bar buttons share a group
   //   with a 64..72 pt bottom tab bar.
-  // - On iOS 26, standalone large surfaces (h > 64 pt) deepen frost up to +35%,
-  //   quantized to 0.5 pt steps to avoid per-frame ImageFilter cache churn.
+  // - Live iOS 26.0 CoreAnimation probing (iPhone 17 Pro, 23A343) shows
+  //   inputBlurRadius = lerp(4/3, 4.0, clamp((h - 48) / 112, 0, 1)) pt,
+  //   mapping to Flutter Gaussian sigma 1.75 * inputBlurRadius (matching
+  //   measured 2.92 pt at h = 62 pt): 2.5 pt (h <= 48), 3.0 pt (h = 62),
+  //   5.5 pt (h = 120), 7.0 pt (h >= 160), quantized to 0.5 pt steps to avoid
+  //   per-frame ImageFilter cache churn.
+  final double ios26BlurT = ((h - 48.0) / 112.0).clamp(0.0, 1.0);
+  final double ios26TargetSigma = _lerp(7.0 / 3.0, 7.0, ios26BlurT);
   final double scaledFrost = baseFrost <= 0
       ? 0.0
       : isIos27
           ? baseFrost
-          : quantizeSigmaHalfPt(baseFrost * (1.0 + 0.35 * largeT));
+          : quantizeSigmaHalfPt(ios26TargetSigma * (baseFrost / 3.0));
 
   final double shadowOpacityScale = _lerp(1.0, 0.55, largeT);
 
   // Size-adaptive frost opacity:
-  // - iOS 26 (ios26Light / ios26Dark): single-pass full-shape frost (1.0),
+  // - iOS 26 (ios26Light / ios26Dark): single-pass full-shape blur (1.0),
   //   eliminating odd-row FrostRows clip tessellation and the ghost loop for a
-  //   1-4 tap full-resolution refracted cloud read (~9-36x lower fragment
-  //   bandwidth). Matches CoreAnimation iOS 26 (heavy blur without iOS 27's
-  //   crisp directional ghost pass).
-  // - iOS 27 (ios27Light / ios27Dark): keeps 0.50 light / 0.65 dark on controls
+  //   1-4 tap full-resolution refracted read (~9-36x lower fragment bandwidth).
+  //   Matches live CoreAnimation iOS 26.0 (single-pass 2.5..8.0 pt blur with
+  //   no blurFill cloud).
+  // - iOS 27 (ios27Light / ios27Dark): keeps 0.50 (live CoreAnimation
+  //   inputBlurFillNormalOpacity = 0.50 in both light and dark) on controls
   //   <= 64 pt (buttons, pills, tab bars) so scrolling content & bevel
   //   refractions stay sharp and vivid, ramping smoothly to 1.0 by h = 160 pt
   //   so large non-overlay cards unlock the zero-FrostRows / single-pass fast
@@ -394,6 +474,20 @@ ResolvedGlassFaceOptics resolveGlassFaceOptics(
           ? _lerp(baseFrostOpacity, 1.0, largeT)
           : 1.0;
 
+  // CoreAnimation inner refraction amplitude law:
+  //   B = min(0.25 * h, 20.0) pt for both iOS 26 & iOS 27 .regular.
+  //   A = min(0.50 * h, 60.0) pt on iOS 27, min(0.80 * h, 60.0) pt on iOS 26.
+  // With preset refractiveIndex = 1.24, 8 * (n - 1) = 1.92, so scaling by
+  // A / (1.92 * B) hits exact A at n = 1.24 while keeping custom
+  // refractiveIndex overrides linear down to 0 at n = 1.0.
+  final double baseBevelPt = (0.25 * h).clamp(8.0 / 3.0, 20.0);
+  final double targetAmpPt =
+      isIos27 ? math.min(0.50 * h, 60.0) : math.min(0.80 * h, 60.0);
+  final double effectiveRefractScale =
+      settings.lensModel == GlassLensModel.paraxial
+          ? (targetAmpPt / (1.92 * baseBevelPt))
+          : 1.0;
+
   return ResolvedGlassFaceOptics(
     faceBlack: faceBlack,
     faceWhite: faceWhite,
@@ -406,6 +500,7 @@ ResolvedGlassFaceOptics resolveGlassFaceOptics(
     effectiveFrostSigma: math.max(0.0, scaledFrost),
     effectiveFrostOpacity: effectiveFrostOpacity,
     effectiveThickness: effectiveThickness,
+    effectiveRefractScale: effectiveRefractScale,
     shadowOpacityScale: shadowOpacityScale,
   );
 }

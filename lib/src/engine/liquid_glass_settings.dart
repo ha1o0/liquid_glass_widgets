@@ -304,18 +304,21 @@ class LiquidGlassSettings {
 
   /// iOS 26.0 `glassEffect(.regular)` in the light appearance.
   ///
-  /// Calibrated against the native iOS 26.0 simulator (`iPhone 17 Pro, iOS 26.0`):
-  /// brighter white frosted surface (`rgb(250, 250, 255)`) with a bright white
-  /// specular rim (`rimLight: 1.0`) and **no dark hairline border** (`rimShade: 0.0`).
+  /// Calibrated against the live iOS 26.0 simulator (`iPhone 17 Pro, iOS 26.0`):
+  /// crisp low-blur liquid glass (`frost: 3.0` ramping smoothly to `8.0` on
+  /// large platters, single-pass `frostOpacity: 1.0`, `frostWeight: 1.0`),
+  /// deep CoreAnimation spherical dome rim refraction (`-0.80 * h`), bright
+  /// luminous face (`faceBlack: 0.42..0.50`, `fill: +0.43`), and specular rim
+  /// with **no dark hairline border** (`rimShade: 0.0`).
   static const LiquidGlassSettings ios26Light = LiquidGlassSettings(
     glassColor: Color(0x9EFBFBFF),
     saturation: 2.1,
     blur: 0.6,
     blurWeight: 0.8,
-    frost: 14,
-    frostOpacity: 0.82,
+    frost: 3.0,
+    frostOpacity: 1.0,
     frostClamp: 0.44,
-    frostWeight: 2.0,
+    frostWeight: 1.0,
     thickness: 32,
     refractiveIndex: 1.24,
     lensModel: GlassLensModel.paraxial,
@@ -334,20 +337,22 @@ class LiquidGlassSettings {
 
   /// iOS 26.0 `glassEffect(.regular)` in the dark appearance.
   ///
-  /// Calibrated against the native iOS 26.0 simulator (`iPhone 17 Pro, iOS 26.0`):
-  /// deeper uniform dark platter (`rgb(25, 25, 26)`), `bodyShade: 0.0`, and
-  /// crisp 135° directional + Fresnel specular rim (`lightIntensity: 0.18`,
-  /// `ambientStrength: 0.05`, `fresnelStrength: 0.30`, `rimLight: 0.22`,
-  /// `rimShade: 0.0`).
+  /// Calibrated against the live iOS 26.0 simulator (`iPhone 17 Pro, iOS 26.0`):
+  /// crisp translucent smoked liquid glass (`frost: 3.0` ramping smoothly to
+  /// `8.0` on large platters, single-pass `frostOpacity: 1.0`,
+  /// `frostWeight: 1.0`), deep CoreAnimation spherical dome rim refraction
+  /// (`-0.80 * h`), `bodyShade: 0.0`, and crisp 135° directional + Fresnel
+  /// specular rim (`lightIntensity: 0.18`, `ambientStrength: 0.05`,
+  /// `fresnelStrength: 0.30`, `rimLight: 0.22`, `rimShade: 0.0`).
   static const LiquidGlassSettings ios26Dark = LiquidGlassSettings(
     glassColor: Color(0x19FFFFFF),
     saturation: 1.4,
     blur: 0.6,
     blurWeight: 2.5,
-    frost: 14,
-    frostOpacity: 0.85,
+    frost: 3.0,
+    frostOpacity: 1.0,
     frostClamp: -0.49,
-    frostWeight: 0.5,
+    frostWeight: 1.0,
     thickness: 32,
     refractiveIndex: 1.24,
     lensModel: GlassLensModel.paraxial,
@@ -447,9 +452,9 @@ class LiquidGlassSettings {
     blur: 0.6,
     blurWeight: 2.5,
     frost: 8,
-    frostOpacity: 0.65,
+    frostOpacity: 0.5,
     frostClamp: -0.45,
-    frostWeight: 0.5,
+    frostWeight: 1.0,
     thickness: 32,
     refractiveIndex: 1.24,
     lensModel: GlassLensModel.paraxial,
@@ -521,10 +526,11 @@ class LiquidGlassSettings {
   );
 
   /// iOS 27 `UIGlassEffect.Style.clear` preset — calibrated against live
-  /// iOS 27.0 `UIButton.Configuration.clearGlass()` across both Light and Dark
-  /// appearances (`blur: 0.75`, `saturation: 1.06`, no frost veil or drop
-  /// shadow, deep paraxial edge refraction, appearance-invariant additive face
-  /// lift, symmetric `1 pt` vertical specular rim, and crisp end-cap hairline).
+  /// iOS 27.0 `UIButton.Configuration.clearGlass()` and `.glassEffect(.clear)`
+  /// across both Light and Dark appearances (`blur: 0.75`, `saturation: 1.06`,
+  /// no frost veil or drop shadow, size-adaptive CoreAnimation dome edge
+  /// refraction, appearance-invariant additive face lift, symmetric `1 pt`
+  /// vertical specular rim, and crisp end-cap hairline).
   static const LiquidGlassSettings ios27Clear = LiquidGlassSettings(
     glassColor: Color(0x00FFFFFF),
     bodyMode: GlassBodyMode.clear,
@@ -544,6 +550,7 @@ class LiquidGlassSettings {
     rimShadeEnds: 0.0,
     rimLight: 1.0,
     shadowElevation: 0,
+    sizeAdaptive: true,
   );
 
   /// Resolves [ios26Clear] or [ios27Clear] based on the ambient
@@ -656,9 +663,10 @@ class LiquidGlassSettings {
   /// At `1.0` (the default) the frost replaces the content under it. Below
   /// that a copy of the content, blurred by [blur], shows through and keeps
   /// `1 - frostOpacity` of its contrast against the cloud; see [frostClamp]
-  /// for the side of it that is held back. Calibrated to `0.50` light, `0.65`
-  /// dark on controls up to 64 pt, ramping smoothly upward on larger platters
-  /// when [sizeAdaptive] is enabled.
+  /// for the side of it that is held back. Calibrated to `0.50` in both light
+  /// and dark appearances on controls up to 64 pt (matching live iOS 27
+  /// `inputBlurFillNormalOpacity = 0.50`), ramping smoothly upward on larger
+  /// platters when [sizeAdaptive] is enabled.
   final double frostOpacity;
 
   /// How far the copy of the content showing through the [frost] may stray

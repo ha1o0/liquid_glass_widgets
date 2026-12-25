@@ -85,6 +85,7 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 
 import '../../src/renderer/glass_frost_budget.dart';
+import '../../src/renderer/glass_scroll_edge_budget.dart';
 import '../../types/glass_quality.dart';
 import '../../types/glass_quality_change_reason.dart';
 import '../../utils/glass_quality_adapter.dart';
@@ -731,10 +732,23 @@ class _GlassAdaptiveScopeState extends State<GlassAdaptiveScope>
 
   late GlassQualityAdapter _adapter;
   late GlassQuality _effectiveQuality;
+  AdaptivePhase _publishedPhase = AdaptivePhase.probe;
   bool _frostEnabled = true;
+  bool _scrollEdgeBlurEnabled = true;
+  final GlassScrollEdgeBlurTracker _scrollEdgeBlurTracker =
+      GlassScrollEdgeBlurTracker();
   bool _adapterInitialized = false;
   double _activeRefreshRate = 60.0;
   ui.FlutterView? _view;
+
+  bool _seedScrollEdgeBlurEnabled(GlassQuality seededQuality) =>
+      seededQuality == GlassQuality.minimal
+          ? false
+          : (widget.initialQuality == null &&
+                  GlassQualityAdapter.sessionSettledQuality != null
+              ? (GlassQualityAdapter.sessionSettledScrollEdgeBlurEnabled ??
+                  true)
+              : true);
 
   @override
   void initState() {
@@ -755,6 +769,7 @@ class _GlassAdaptiveScopeState extends State<GlassAdaptiveScope>
             _effectiveQuality == GlassQuality.premium
         ? (GlassQualityAdapter.sessionSettledFrostEnabled ?? true)
         : true;
+    _scrollEdgeBlurEnabled = _seedScrollEdgeBlurEnabled(_effectiveQuality);
     WidgetsBinding.instance.addObserver(this);
   }
 
@@ -768,8 +783,9 @@ class _GlassAdaptiveScopeState extends State<GlassAdaptiveScope>
       _createAdapter(hz);
       _adapterInitialized = true;
       _adapter.start();
+      _publishedPhase = _adapter.phase;
     } else if (hz != _activeRefreshRate) {
-      _recreateAdapterForRefreshRate(hz);
+      _updateAdapterForRefreshRate(hz);
     }
   }
 
@@ -781,7 +797,7 @@ class _GlassAdaptiveScopeState extends State<GlassAdaptiveScope>
     }
     final hz = _resolveDisplayRefreshRate();
     if (hz != _activeRefreshRate) {
-      _recreateAdapterForRefreshRate(hz);
+      _updateAdapterForRefreshRate(hz);
     }
   }
 
@@ -796,11 +812,15 @@ class _GlassAdaptiveScopeState extends State<GlassAdaptiveScope>
     return 60.0;
   }
 
-  void _recreateAdapterForRefreshRate(double hz) {
+  void _updateAdapterForRefreshRate(double hz) {
     _activeRefreshRate = hz;
-    _adapter.stop();
-    _createAdapter(hz);
-    _adapter.start();
+    final thresholds = _resolveRefreshRateThresholds(hz);
+    _adapter.updateDisplayRefreshRate(
+      displayRefreshRate: hz,
+      targetFrameMs: thresholds.targetFrameMs,
+      warmupPremiumThresholdMs: thresholds.warmupPremiumThresholdMs,
+      warmupStandardThresholdMs: thresholds.warmupStandardThresholdMs,
+    );
   }
 
   @override
@@ -831,10 +851,12 @@ class _GlassAdaptiveScopeState extends State<GlassAdaptiveScope>
               _effectiveQuality == GlassQuality.premium
           ? (GlassQualityAdapter.sessionSettledFrostEnabled ?? true)
           : true;
+      _scrollEdgeBlurEnabled = _seedScrollEdgeBlurEnabled(_effectiveQuality);
       _activeRefreshRate = _resolveDisplayRefreshRate();
       _createAdapter(_activeRefreshRate);
       _adapterInitialized = true;
       _adapter.start();
+      _publishedPhase = _adapter.phase;
     }
   }
 
@@ -844,6 +866,7 @@ class _GlassAdaptiveScopeState extends State<GlassAdaptiveScope>
     if (_adapterInitialized) {
       _adapter.stop();
     }
+    _view = null;
     super.dispose();
   }
 
@@ -857,7 +880,11 @@ class _GlassAdaptiveScopeState extends State<GlassAdaptiveScope>
     }
   }
 
-  void _createAdapter(double refreshRateHz) {
+  ({
+    int targetFrameMs,
+    double warmupPremiumThresholdMs,
+    double warmupStandardThresholdMs,
+  }) _resolveRefreshRateThresholds(double refreshRateHz) {
     final bool scaleBudgetForRefresh =
         widget.adaptToDisplayRefreshRate && refreshRateHz > 60.0;
     final int effectiveTargetFrameMs =
@@ -875,31 +902,69 @@ class _GlassAdaptiveScopeState extends State<GlassAdaptiveScope>
             widget.warmupStandardThresholdMs == _kDefaultWarmupStandardMs
         ? effectiveTargetFrameMs + _kWarmupStandardHeadroomMs
         : widget.warmupStandardThresholdMs;
+    return (
+      targetFrameMs: effectiveTargetFrameMs,
+      warmupPremiumThresholdMs: effectiveWarmupPremiumMs,
+      warmupStandardThresholdMs: effectiveWarmupStandardMs,
+    );
+  }
 
+  void _createAdapter(double refreshRateHz) {
+    final thresholds = _resolveRefreshRateThresholds(refreshRateHz);
     _adapter = GlassQualityAdapter(
       minQuality: widget.minQuality,
       maxQuality: widget.maxQuality,
-      targetFrameMs: effectiveTargetFrameMs,
+      targetFrameMs: thresholds.targetFrameMs,
       displayRefreshRate: refreshRateHz,
       allowStepUp: widget.allowStepUp,
       initialQuality: widget.initialQuality,
-      warmupPremiumThresholdMs: effectiveWarmupPremiumMs,
-      warmupStandardThresholdMs: effectiveWarmupStandardMs,
+      warmupPremiumThresholdMs: thresholds.warmupPremiumThresholdMs,
+      warmupStandardThresholdMs: thresholds.warmupStandardThresholdMs,
       onQualityChanged: _onQualityChanged,
       onWarmupComplete: _onWarmupComplete,
       frostStep: widget.frostStep,
       onFrostChanged: _onFrostChanged,
+      hasActiveScrollEdgeBlur: () => _scrollEdgeBlurTracker.hasActiveBlur,
+      onScrollEdgeBlurChanged: _onScrollEdgeBlurChanged,
     );
   }
 
+  void _onScrollEdgeBlurChanged(bool enabled) {
+    final adapter = _adapter;
+    final p75 = adapter.lastP75Ms;
+    final p95 = adapter.lastP95Ms;
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !identical(adapter, _adapter)) return;
+      setState(() => _scrollEdgeBlurEnabled = enabled);
+      if (widget.debugLogDiagnostics && kDebugMode) {
+        final metric = p95 != null
+            ? 'P95 ${p95.toStringAsFixed(1)} ms'
+            : p75 != null
+                ? 'P75 ${p75.toStringAsFixed(1)} ms'
+                : '-';
+        debugPrint(
+          'GlassAdaptiveScope: scroll-edge blur ${enabled ? 'on' : 'off'} '
+          '($metric)',
+        );
+      }
+    });
+    SchedulerBinding.instance.ensureVisualUpdate();
+  }
+
   void _onFrostChanged(bool enabled) {
+    final adapter = _adapter;
+    final phase = adapter.phase;
+    final p95 = adapter.lastP95Ms;
     // Like _onQualityChanged: after the frame, not in the middle of it.
     SchedulerBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      setState(() => _frostEnabled = enabled);
+      if (!mounted || !identical(adapter, _adapter)) return;
+      setState(() {
+        _frostEnabled = enabled;
+        _publishedPhase = phase;
+      });
       if (widget.debugLogDiagnostics && kDebugMode) {
         debugPrint('GlassAdaptiveScope: frost ${enabled ? 'on' : 'off'} '
-            '(P95 ${_adapter.lastP95Ms?.toStringAsFixed(1) ?? '-'} ms)');
+            '(P95 ${p95?.toStringAsFixed(1) ?? '-'} ms)');
       }
     });
     // The callback above needs a frame; on a screen that just went idle
@@ -913,13 +978,14 @@ class _GlassAdaptiveScopeState extends State<GlassAdaptiveScope>
   /// [_onQualityChanged] never fires for them, so without this callback their
   /// P75 data would be completely invisible.
   void _onWarmupComplete(GlassQuality settled, double p75Ms, int frames) {
+    final adapter = _adapter;
     // Snapshot synchronously: did quality change as a result of warmup?
     // If yes, _onQualityChanged already fired for this event and will emit the
     // diagnostic — avoid double-firing.
     final noQualityChange = _effectiveQuality == settled;
 
     SchedulerBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
+      if (!mounted || !identical(adapter, _adapter)) return;
       // Nothing to update in state here — _effectiveQuality is already correct.
       // Only emit diagnostic for the no-change path; the changed path was
       // already handled by _onQualityChanged.
@@ -941,26 +1007,29 @@ class _GlassAdaptiveScopeState extends State<GlassAdaptiveScope>
   }
 
   void _onQualityChanged(GlassQuality from, GlassQuality to) {
+    final adapter = _adapter;
     // Snapshot diagnostic fields from the adapter NOW (before the async gap)
     // since the adapter may process further frames in the meantime.
-    final reason = _adapter.lastChangeReason;
-    final p75 = _adapter.lastP75Ms;
-    final p95 = _adapter.lastP95Ms;
-    final frames = _adapter.lastFramesMeasured;
-    final phase = _adapter.phase;
-    // Also snapshot frostEnabled so step-up transitions (standard → premium
-    // with frostStep: true, where the adapter enters premium with frost off
-    // before recovering frost one step later) stay in sync with the scope.
-    final frostEnabled = _adapter.frostEnabled;
+    final reason = adapter.lastChangeReason;
+    final p75 = adapter.lastP75Ms;
+    final p95 = adapter.lastP95Ms;
+    final frames = adapter.lastFramesMeasured;
+    final phase = adapter.phase;
+    // Also snapshot frostEnabled and scrollEdgeBlurEnabled so coupled tier
+    // transitions stay in sync with the scope in a single setState.
+    final frostEnabled = adapter.frostEnabled;
+    final scrollEdgeBlurEnabled = adapter.scrollEdgeBlurEnabled;
 
     // Defer setState to after the next frame draw to avoid causing the very
     // frame drop we are trying to fix. addPostFrameCallback is properly
     // drained in widget tests (unlike scheduleTask).
     SchedulerBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
+      if (!mounted || !identical(adapter, _adapter)) return;
       setState(() {
         _effectiveQuality = to;
+        _publishedPhase = phase;
         _frostEnabled = frostEnabled;
+        _scrollEdgeBlurEnabled = scrollEdgeBlurEnabled;
       });
 
       // Legacy callback — unchanged signature for backward compatibility.
@@ -1025,13 +1094,18 @@ class _GlassAdaptiveScopeState extends State<GlassAdaptiveScope>
     return _InheritedAdaptiveQuality(
       data: GlassAdaptiveScopeData(
         effectiveQuality: _effectiveQuality,
-        phase: _adapter.phase,
+        phase: _publishedPhase,
         frostEnabled: _frostEnabled,
         minimalOpacity: widget.minimalOpacity,
       ),
       child: GlassFrostBudget(
         frostEnabled: _frostEnabled,
-        child: widget.child,
+        child: GlassScrollEdgeBudget(
+          blurEnabled: _scrollEdgeBlurEnabled &&
+              _effectiveQuality != GlassQuality.minimal,
+          tracker: _scrollEdgeBlurTracker,
+          child: widget.child,
+        ),
       ),
     );
   }
